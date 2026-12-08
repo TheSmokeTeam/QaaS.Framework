@@ -18,6 +18,7 @@ public record MetaData
     public Http? Http { get; init; }
     public Redis? Redis { get; init; }
     public Storage? Storage { get; init; }
+    public Temporal? Temporal { get; init; }
 
     /// <summary>
     /// The Serializer that will serialize the generated data, null means no serialization.

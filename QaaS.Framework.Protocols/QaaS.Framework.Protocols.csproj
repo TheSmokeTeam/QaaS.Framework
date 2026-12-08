@@ -36,6 +36,8 @@
       <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.4" />
     <PackageReference Include="Npgsql" Version="10.0.2" />
       <PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.26.100" />
+      <PackageReference Include="Temporalio" Version="1.22.0" />
+      <PackageReference Include="Temporalio.Extensions.Aws.S3Driver.AwsSdk" Version="1.22.0" />
     </ItemGroup>
 
     <ItemGroup>

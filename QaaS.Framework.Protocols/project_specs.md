@@ -6,9 +6,12 @@ Runner (sessions/actions) and Mocker (servers and stub I/O).
 ## Abstractions
 
 - `IConnectable` — `Connect()` / `Disconnect()`.
+- `IAsyncConnectable` — `ConnectAsync()` / `DisconnectAsync()` for native
+  asynchronous protocol clients.
 - `IReader` — single-message consume with timeout.
 - `ISender` — single-message publish.
 - `ITransactor` — sync request → response.
+- `IAsyncTransactor` — async request → response.
 - `IFetcher` — historical / range collection.
 - `IChunkReader`, `IChunkSender` — batch variants.
 
