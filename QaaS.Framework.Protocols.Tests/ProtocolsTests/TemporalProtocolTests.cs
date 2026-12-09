@@ -115,6 +115,50 @@ public class TemporalProtocolTests
         }
     }
 
+    [Test]
+    public void RegionIsOptionalAndDefaultsToUsEast1()
+    {
+        var s3 = new TemporalS3Config
+        {
+            ServiceURL = "http://127.0.0.1:9000",
+            AccessKey = "local",
+            SecretKey = "local",
+            StorageBucket = "test",
+        };
+        var property = typeof(TemporalS3Config).GetProperty(nameof(TemporalS3Config.Region))!;
+        Assert.That(property.IsDefined(typeof(RequiredAttribute), inherit: true), Is.False);
+        Assert.That(s3.Region, Is.EqualTo("us-east-1"));
+        using var protocol = new TemporalProtocol(
+            Config with
+            {
+                S3 = s3,
+            },
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(1)
+        );
+    }
+
+    [TestCase("")]
+    [TestCase("  ")]
+    public void ExplicitBlankRegionFailsAtConstruction(string region)
+    {
+        var config = Config with
+        {
+            S3 = new()
+            {
+                ServiceURL = "http://127.0.0.1:9000",
+                AccessKey = "local",
+                SecretKey = "local",
+                StorageBucket = "test",
+                Region = region,
+            },
+        };
+        var error = Assert.Throws<ValidationException>(() =>
+            TransactorFactory.CreateTransactor(config, NullLogger.Instance, TimeSpan.FromSeconds(1))
+        );
+        Assert.That(error!.Message, Does.Contain(nameof(TemporalS3Config.Region)));
+    }
+
     [TestCase("queue")]
     [TestCase("name")]
     [TestCase("host")]

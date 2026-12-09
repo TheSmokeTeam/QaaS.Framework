@@ -33,6 +33,11 @@ public record TemporalTransactorConfig : ITransactorConfig
 /// <summary>S3 storage for Temporal's external payload converter.</summary>
 public record TemporalS3Config : S3BucketConfig
 {
-    [Required, Description("AWS signing region for this endpoint."), DefaultValue("us-east-1")]
+    [
+        MinLength(1),
+        RegularExpression(@"^\S+$"),
+        Description("AWS signing region for this endpoint."),
+        DefaultValue("us-east-1")
+    ]
     public string Region { get; set; } = "us-east-1";
 }
