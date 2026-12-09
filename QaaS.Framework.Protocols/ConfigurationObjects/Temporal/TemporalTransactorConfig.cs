@@ -43,13 +43,12 @@ public record TemporalTransactorConfig : ITransactorConfig
 public record TemporalS3Config : S3BucketConfig
 {
     /// <summary>Gets or sets an explicit AWS signing region for the configured S3 endpoint.</summary>
-    /// <remarks>Omitting this value leaves region resolution to the AWS SDK, as with the other QaaS S3 protocols.</remarks>
+    /// <remarks>Required when external storage is configured. The client signs requests with this value.</remarks>
     [
+        Required,
         MinLength(1),
         RegularExpression(@"^\S+$"),
-        Description(
-            "Optional signing region for this endpoint. When omitted, the AWS SDK resolves signing as for other QaaS S3 actions."
-        )
+        Description("Required signing region for the Temporal S3 endpoint.")
     ]
     public string? Region { get; set; }
 }

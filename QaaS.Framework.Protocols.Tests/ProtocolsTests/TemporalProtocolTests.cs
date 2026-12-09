@@ -5,6 +5,7 @@ using Amazon.S3;
 using Google.Protobuf;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using QaaS.Framework.Configurations.CommonConfigurationObjects;
 using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
 using QaaS.Framework.Protocols.Protocols;
 using QaaS.Framework.Protocols.Protocols.Factories;
@@ -121,32 +122,11 @@ public class TemporalProtocolTests
         }
     }
 
-    [Test]
-    public void OmittingRegionLeavesSigningToTheAwsSdk()
-    {
-        var s3 = new TemporalS3Config
-        {
-            ServiceURL = "http://127.0.0.1:9000",
-            AccessKey = "local",
-            SecretKey = "local",
-            StorageBucket = "test",
-        };
-        var property = typeof(TemporalS3Config).GetProperty(nameof(TemporalS3Config.Region))!;
-        Assert.That(property.IsDefined(typeof(RequiredAttribute), inherit: true), Is.False);
-        Assert.That(s3.Region, Is.Null);
-        using var protocol = new TemporalProtocol(
-            Config with
-            {
-                S3 = s3,
-            },
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(1)
-        );
-    }
-
+    [TestCase(null)]
     [TestCase("")]
     [TestCase("  ")]
-    public void ExplicitBlankRegionFailsAtConstruction(string region)
+    [TestCase("two regions")]
+    public void StorageRequiresAnExplicitSigningRegion(string? region)
     {
         var config = Config with
         {
@@ -383,16 +363,15 @@ public class TemporalProtocolTests
     [TestCase("custom-signing-scope")]
     public void AwsClientUsesCallerEndpointAndOnlyTheExplicitSigningRegion(string? region)
     {
-        var settings = new TemporalS3Config
+        var settings = new S3BucketConfig
         {
             AccessKey = "test",
             SecretKey = "test",
             StorageBucket = "test",
-            Region = region,
             ServiceURL = "http://127.0.0.1:9000",
             ForcePathStyle = false,
         };
-        using var aws = S3ClientFactory.Create(settings, settings.Region);
+        using var aws = S3ClientFactory.Create(settings, region);
         var options = (AmazonS3Config)aws.Config;
         var sibling = new AmazonS3Config
         {
@@ -578,6 +557,7 @@ public class TemporalProtocolTests
                 ? new TemporalS3Config
                 {
                     StorageBucket = "activities",
+                    Region = "eu-central-1",
                     ServiceURL = "http://127.0.0.1:1",
                     AccessKey = "fixture",
                     SecretKey = "fixture",
