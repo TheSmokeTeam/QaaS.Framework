@@ -31,13 +31,15 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private readonly object _lifetime = new();
     private bool _disposed;
-    private int _operations;
+
+    // The action and each unfinished SDK operation hold one reference to the shared storage client.
+    private int _owners = 1;
 
     internal TemporalProtocol(
         TemporalTransactorConfig config,
         ILogger logger,
         TimeSpan timeout,
-        ITemporalClient? client = null
+        Func<TemporalClientConnectOptions, ITemporalClient>? createClient = null
     )
     {
         Validator.ValidateObject(config, new(config), validateAllProperties: true);
@@ -55,7 +57,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         if (config.S3 is { } s3)
         {
             Validator.ValidateObject(s3, new(s3), validateAllProperties: true);
-            _storage = S3Client.CreateAwsClient(s3, s3.Region);
+            _storage = S3ClientFactory.Create(s3, s3.Region);
         }
         try
         {
@@ -69,18 +71,14 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                         )
                     ),
                 };
-            _client =
-                client
-                ?? TemporalClient.CreateLazy(
-                    new(config.TargetHost!)
-                    {
-                        Namespace = config.Namespace!,
-                        DataConverter = converter,
-                    }
-                );
+            createClient ??= TemporalClient.CreateLazy;
+            _client = createClient(
+                new(config.TargetHost!) { Namespace = config.Namespace!, DataConverter = converter }
+            );
         }
         catch
         {
+            _shutdown.Dispose();
             _storage?.Dispose();
             throw;
         }
@@ -115,7 +113,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             cancel = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
-            _operations++;
+            Interlocked.Increment(ref _owners);
         }
         Task? pending = null;
         try
@@ -257,11 +255,13 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     private void Release(CancellationTokenSource cancel)
     {
         cancel.Dispose();
-        lock (_lifetime)
-        {
-            if (--_operations == 0 && _disposed)
-                _storage?.Dispose();
-        }
+        ReleaseStorage();
+    }
+
+    private void ReleaseStorage()
+    {
+        if (Interlocked.Decrement(ref _owners) == 0)
+            _storage?.Dispose();
     }
 
     /// <summary>Interrupts local waits. Accepted remote activities continue under their Temporal timeouts.</summary>
@@ -272,10 +272,15 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             if (_disposed)
                 return;
             _disposed = true;
+        }
+        try
+        {
             _shutdown.Cancel();
+        }
+        finally
+        {
             _shutdown.Dispose();
-            if (_operations == 0)
-                _storage?.Dispose();
+            ReleaseStorage();
         }
     }
 }

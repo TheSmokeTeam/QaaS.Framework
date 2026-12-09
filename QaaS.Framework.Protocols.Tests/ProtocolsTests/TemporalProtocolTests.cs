@@ -206,8 +206,14 @@ public class TemporalProtocolTests
             TransactorFactory.CreateTransactor(Config, NullLogger.Instance, TimeSpan.Zero)
         );
 
-    [Test]
-    public void AmbiguousAcknowledgementReportsIdWithoutRetryingOrLoggingPayload()
+    [TestCase(RpcException.StatusCode.Unavailable, true)]
+    [TestCase(RpcException.StatusCode.DeadlineExceeded, true)]
+    [TestCase(RpcException.StatusCode.Unknown, true)]
+    [TestCase(RpcException.StatusCode.Unauthenticated, false)]
+    public void StartRpcFailuresReportIdentityAndAcknowledgementStatus(
+        RpcException.StatusCode status,
+        bool uncertain
+    )
     {
         var client = new Mock<ITemporalClient>();
         StartActivityOptions? captured = null;
@@ -222,14 +228,12 @@ public class TemporalProtocolTests
             .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
                 (_, _, opts) => captured = opts
             )
-            .ThrowsAsync(
-                new RpcException(RpcException.StatusCode.Unavailable, "sensitive contents", null)
-            );
+            .ThrowsAsync(new RpcException(status, "sensitive contents", null));
         using var protocol = new TemporalProtocol(
             Config,
             NullLogger.Instance,
             TimeSpan.FromSeconds(2),
-            client.Object
+            _ => client.Object
         );
         var ex = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = "sensitive input" })
@@ -238,9 +242,15 @@ public class TemporalProtocolTests
         {
             Assert.That(
                 ex.Message,
-                Does.Contain("start failed").And.Contain("Unavailable").And.Contain(captured!.Id)
+                Does.Contain("start failed")
+                    .And.Contain(status.ToString())
+                    .And.Contain(captured!.Id)
             );
             Assert.That(ex.ToString(), Does.Not.Contain("sensitive"));
+            Assert.That(
+                ex.Message.Contains("Start acknowledgement uncertain"),
+                Is.EqualTo(uncertain)
+            );
             Assert.That(captured!.IdReusePolicy, Is.EqualTo(ActivityIdReusePolicy.RejectDuplicate));
             Assert.That(captured.Rpc!.Retry, Is.False);
         });
@@ -289,7 +299,7 @@ public class TemporalProtocolTests
             Config,
             NullLogger.Instance,
             TimeSpan.FromSeconds(2),
-            client.Object
+            _ => client.Object
         );
         for (var i = 0; i < 2; i++)
         {
@@ -354,7 +364,7 @@ public class TemporalProtocolTests
             Config,
             NullLogger.Instance,
             TimeSpan.FromSeconds(30),
-            client.Object
+            _ => client.Object
         );
         var invocation = Task.Run(() => protocol.Transact(new()));
         await polling.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -382,7 +392,7 @@ public class TemporalProtocolTests
             ServiceURL = "http://127.0.0.1:9000",
             ForcePathStyle = false,
         };
-        using var aws = S3Client.CreateAwsClient(settings, settings.Region);
+        using var aws = S3ClientFactory.Create(settings, settings.Region);
         var options = (AmazonS3Config)aws.Config;
         var sibling = new AmazonS3Config
         {
@@ -456,7 +466,7 @@ public class TemporalProtocolTests
             Config,
             NullLogger.Instance,
             TimeSpan.FromSeconds(5),
-            client.Object
+            _ => client.Object
         );
         var failure = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = sensitive })
@@ -480,9 +490,7 @@ public class TemporalProtocolTests
     [Test]
     public async Task ExpiredStartAcknowledgementIsNeverPolledOrReplayed()
     {
-        var pending = new TaskCompletionSource<ActivityHandle>(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
+        var pending = new TaskCompletionSource<ActivityHandle>();
         var client = new Mock<ITemporalClient>();
         StartActivityOptions? sent = null;
         client
@@ -501,7 +509,7 @@ public class TemporalProtocolTests
             Config,
             NullLogger.Instance,
             TimeSpan.FromMilliseconds(100),
-            client.Object
+            _ => client.Object
         );
         var timeout = Assert.ThrowsAsync<TimeoutException>(async () =>
             await Task.Run(() => protocol.Transact(new())).WaitAsync(TimeSpan.FromSeconds(5))
@@ -527,11 +535,14 @@ public class TemporalProtocolTests
         Assert.Throws<ObjectDisposedException>(() => protocol.Transact(new()));
     }
 
-    [Test]
-    public void InvalidWireEncodingFailsDuringDecodeWithoutExposingPayload()
+    [TestCase(null)]
+    [TestCase("unknown/encoding")]
+    [TestCase("json/plain")]
+    public void InvalidPayloadFailsDuringDecodeWithoutExposingTheBody(string? encoding)
     {
         var payload = new Payload { Data = ByteString.CopyFromUtf8("private-result") };
-        payload.Metadata["encoding"] = ByteString.CopyFromUtf8("unknown/encoding");
+        if (encoding != null)
+            payload.Metadata["encoding"] = ByteString.CopyFromUtf8(encoding);
         var client = new Mock<ITemporalClient>();
         var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
         handle
@@ -550,10 +561,127 @@ public class TemporalProtocolTests
             Config,
             NullLogger.Instance,
             TimeSpan.FromSeconds(5),
-            client.Object
+            _ => client.Object
         );
         var failure = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
         Assert.That(failure.Message, Does.Contain("decode failed").And.Contain("RunId=run"));
         Assert.That(failure.ToString(), Does.Not.Contain("private-result"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ClientCreationFailurePreservesTheCauseWithOrWithoutStorage(bool useStorage)
+    {
+        var config = Config with
+        {
+            S3 = useStorage
+                ? new TemporalS3Config
+                {
+                    StorageBucket = "activities",
+                    ServiceURL = "http://127.0.0.1:1",
+                    AccessKey = "fixture",
+                    SecretKey = "fixture",
+                }
+                : null,
+        };
+        var expected = new InvalidOperationException("Local client initialization failed.");
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            new TemporalProtocol(
+                config,
+                NullLogger.Instance,
+                TimeSpan.FromSeconds(1),
+                options =>
+                {
+                    Assert.That(options.TargetHost, Is.EqualTo(config.TargetHost));
+                    Assert.That(options.Namespace, Is.EqualTo(config.Namespace));
+                    Assert.That(
+                        options.DataConverter.ExternalStorage != null,
+                        Is.EqualTo(useStorage)
+                    );
+                    throw expected;
+                }
+            )
+        );
+        Assert.That(error, Is.SameAs(expected));
+    }
+
+    [Test]
+    public void ALocalStartConversionFailureIsReportedAsAStartFailure()
+    {
+        var client = new Mock<ITemporalClient>();
+        client
+            .Setup(c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                )
+            )
+            .ThrowsAsync(new JsonException("private-malformed-input"));
+        using var protocol = new TemporalProtocol(
+            Config,
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(1),
+            _ => client.Object
+        );
+        var error = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
+        Assert.That(
+            error.Message,
+            Does.Contain("start failed")
+                .And.Contain("JsonException")
+                .And.Not.Contain("acknowledgement uncertain")
+        );
+        Assert.That(error.ToString(), Does.Not.Contain("private-malformed-input"));
+    }
+
+    [Test]
+    public void MixedNestedJsonSurvivesTheNativeResultAndSessionStorage()
+    {
+        var body = new object?[] { true, 3.5, null, new { values = new[] { "x", "y" } } };
+        var raw = new RawValue(DataConverter.Default.PayloadConverter.ToPayload(body));
+        var client = new Mock<ITemporalClient>();
+        var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
+        handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ReturnsAsync(raw);
+        client
+            .Setup(c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                )
+            )
+            .ReturnsAsync(handle.Object);
+        using var protocol = new TemporalProtocol(
+            Config,
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(1),
+            _ => client.Object
+        );
+        var (input, output) = protocol.Transact(new() { Body = body });
+        Assert.That(input.Body, Is.SameAs(body));
+        Assert.That(input.MetaData!.Temporal, Is.EqualTo(output!.MetaData!.Temporal));
+        var session = new SessionData
+        {
+            Outputs =
+            [
+                new()
+                {
+                    Name = "echo",
+                    SerializationType = protocol.GetOutputCommunicationSerializationType(),
+                    Data = [output],
+                },
+            ],
+        };
+        var restored = SessionDataSerialization.DeserializeSessionData(
+            SessionDataSerialization.SerializeSessionData(session)
+        );
+        var json = (JsonElement)restored.Outputs!.Single().Data.Single().Body!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(json[0].GetBoolean(), Is.True);
+            Assert.That(json[1].GetDouble(), Is.EqualTo(3.5));
+            Assert.That(json[2].ValueKind, Is.EqualTo(JsonValueKind.Null));
+            Assert.That(json[3].GetProperty("values")[1].GetString(), Is.EqualTo("y"));
+        });
     }
 }

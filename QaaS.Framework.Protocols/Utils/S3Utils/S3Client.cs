@@ -4,7 +4,6 @@ using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Extensions.Logging;
-using QaaS.Framework.Configurations.CommonConfigurationObjects;
 using QaaS.Framework.Protocols.Extentions;
 
 namespace QaaS.Framework.Protocols.Utils.S3Utils;
@@ -18,15 +17,6 @@ public class S3Client : IS3Client
     private readonly ILogger? _logger;
     private readonly int? _maxRetryCount;
     public IAmazonS3 Client { get; init; }
-
-    /// <summary>Creates an action-owned AWS client with the configured QaaS endpoint and credentials.</summary>
-    internal static AmazonS3Client CreateAwsClient(S3BucketConfig config, string? signingRegion = null)
-    {
-        var options = new AmazonS3Config { ServiceURL = config.ServiceURL, ForcePathStyle = config.ForcePathStyle };
-        if (signingRegion != null)
-            options.AuthenticationRegion = signingRegion;
-        return new AmazonS3Client(config.AccessKey, config.SecretKey, options);
-    }
 
     /// <summary>
     /// Constructor of S3SingleClientDataManipulator
