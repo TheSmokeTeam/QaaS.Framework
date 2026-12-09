@@ -3,6 +3,7 @@ using System.Text.Json;
 using Amazon.S3;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
+using QaaS.Framework.Protocols.Utils.S3Utils;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.SDK.Session.MetaDataObjects;
 using QaaS.Framework.Serialization;
@@ -15,7 +16,9 @@ using Temporalio.Extensions.Aws.S3Driver.AwsSdk;
 
 namespace QaaS.Framework.Protocols.Protocols;
 
-/// <summary>Starts a standalone activity and waits for the result of that execution.</summary>
+/// <summary>Starts a standalone Temporal activity with one argument and waits on its accepted execution.</summary>
+/// <remarks>One Runner transaction action shares this client across its invocations. Each start receives a new
+/// activity ID. A local wait expiry leaves accepted remote work under Temporal's schedule-to-close timeout.</remarks>
 public sealed class TemporalProtocol : ITransactor, IDisposable
 {
     private readonly ITemporalClient _client;
@@ -52,16 +55,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         if (config.S3 is { } s3)
         {
             Validator.ValidateObject(s3, new(s3), validateAllProperties: true);
-            _storage = new AmazonS3Client(
-                s3.AccessKey,
-                s3.SecretKey,
-                new AmazonS3Config
-                {
-                    ServiceURL = s3.ServiceURL,
-                    AuthenticationRegion = s3.Region,
-                    ForcePathStyle = s3.ForcePathStyle,
-                }
-            );
+            _storage = S3Client.CreateAwsClient(s3, s3.Region);
         }
         try
         {
@@ -92,13 +86,19 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>Uses typed JSON to preserve the original input when Runner persists session data.</summary>
     public SerializationType? GetInputCommunicationSerializationType() => SerializationType.Json;
 
-    /// <inheritdoc />
+    /// <summary>Uses typed JSON to preserve the decoded result in reports and saved sessions.</summary>
     public SerializationType? GetOutputCommunicationSerializationType() => SerializationType.Json;
 
-    /// <inheritdoc />
+    /// <summary>Passes the input body as one activity argument, including array or null bodies.</summary>
+    /// <param name="dataToSend">Original request body and metadata selected by Runner.</param>
+    /// <returns>The timestamped request and decoded response with their shared Temporal execution identity.</returns>
+    /// <exception cref="TimeoutException">The local acknowledgement or result wait expired or was interrupted.</exception>
+    /// <exception cref="InvalidOperationException">Temporal rejected the request, the activity failed, or its payload could not be read.</exception>
+    /// <exception cref="ObjectDisposedException">The action has disposed its transactor.</exception>
+    /// <qaas-docs group="Framework APIs" subgroup="Protocols" />
     public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend) =>
         TransactAsync(dataToSend).GetAwaiter().GetResult();
 
@@ -188,11 +188,11 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                 stage == "start"
                 && e
                     is RpcException
-                    {
-                        Code: RpcException.StatusCode.Unavailable
+                {
+                    Code: RpcException.StatusCode.Unavailable
                             or RpcException.StatusCode.DeadlineExceeded
                             or RpcException.StatusCode.Unknown
-                    }
+                }
                     ? " Start acknowledgement uncertain; remote outcome unknown."
                     : "";
             // Remote exception messages can include worker payloads, S3 keys and credentials.

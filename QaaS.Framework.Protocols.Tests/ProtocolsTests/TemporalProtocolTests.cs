@@ -1,15 +1,21 @@
 using System.ComponentModel.DataAnnotations;
+using System.Net;
 using System.Text.Json;
+using Amazon.S3;
+using Google.Protobuf;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
 using QaaS.Framework.Protocols.Protocols;
 using QaaS.Framework.Protocols.Protocols.Factories;
+using QaaS.Framework.Protocols.Utils.S3Utils;
 using QaaS.Framework.SDK.Session;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.SDK.Session.SessionDataObjects;
 using QaaS.Framework.Serialization;
+using Temporalio.Api.Common.V1;
 using Temporalio.Api.Enums.V1;
+using Temporalio.Api.Failure.V1;
 using Temporalio.Client;
 using Temporalio.Converters;
 using Temporalio.Exceptions;
@@ -116,7 +122,7 @@ public class TemporalProtocolTests
     }
 
     [Test]
-    public void RegionIsOptionalAndDefaultsToUsEast1()
+    public void OmittingRegionLeavesSigningToTheAwsSdk()
     {
         var s3 = new TemporalS3Config
         {
@@ -127,7 +133,7 @@ public class TemporalProtocolTests
         };
         var property = typeof(TemporalS3Config).GetProperty(nameof(TemporalS3Config.Region))!;
         Assert.That(property.IsDefined(typeof(RequiredAttribute), inherit: true), Is.False);
-        Assert.That(s3.Region, Is.EqualTo("us-east-1"));
+        Assert.That(s3.Region, Is.Null);
         using var protocol = new TemporalProtocol(
             Config with
             {
@@ -361,5 +367,193 @@ public class TemporalProtocolTests
             Does.Contain("local shutdown interrupted result").And.Contain("RunId=run")
         );
         handle.Verify(h => h.CancelAsync(It.IsAny<ActivityCancelOptions>()), Times.Never);
+    }
+
+    [TestCase(null)]
+    [TestCase("custom-signing-scope")]
+    public void AwsClientUsesCallerEndpointAndOnlyTheExplicitSigningRegion(string? region)
+    {
+        var settings = new TemporalS3Config
+        {
+            AccessKey = "test",
+            SecretKey = "test",
+            StorageBucket = "test",
+            Region = region,
+            ServiceURL = "http://127.0.0.1:9000",
+            ForcePathStyle = false,
+        };
+        using var aws = S3Client.CreateAwsClient(settings, settings.Region);
+        var options = (AmazonS3Config)aws.Config;
+        var sibling = new AmazonS3Config
+        {
+            ServiceURL = settings.ServiceURL,
+            ForcePathStyle = settings.ForcePathStyle,
+        };
+        Assert.Multiple(() =>
+        {
+            Assert.That(options.ServiceURL, Is.EqualTo(sibling.ServiceURL));
+            Assert.That(options.ForcePathStyle, Is.EqualTo(sibling.ForcePathStyle));
+            Assert.That(
+                options.AuthenticationRegion,
+                Is.EqualTo(region ?? sibling.AuthenticationRegion)
+            );
+        });
+    }
+
+    [TestCase("remote timeout", "remote activity timeout: ScheduleToClose")]
+    [TestCase("worker failure", "remote activity application failure")]
+    [TestCase("S3 object", "S3 storage: HTTP 404")]
+    [TestCase("S3 credentials", "S3 storage: HTTP 403")]
+    [TestCase("access denied", "service RPC: PermissionDenied")]
+    [TestCase("remote failure", "remote activity failure")]
+    [TestCase("conversion", "JsonException")]
+    public async Task ResultFailuresRetainRunIdentityAndHidePayloads(
+        string scenario,
+        string expected
+    )
+    {
+        const string sensitive = "private-payload-and-key";
+        var remoteTimeout = new Failure
+        {
+            Message = sensitive,
+            TimeoutFailureInfo = new() { TimeoutType = TimeoutType.ScheduleToClose },
+        };
+        var error = scenario switch
+        {
+            "remote timeout" => await DataConverter.Default.ToExceptionAsync(remoteTimeout),
+            "worker failure" => new ApplicationFailureException(sensitive),
+            "S3 object" => new InvalidOperationException(
+                sensitive,
+                new AmazonS3Exception(sensitive) { StatusCode = HttpStatusCode.NotFound }
+            ),
+            "S3 credentials" => new AmazonS3Exception(sensitive)
+            {
+                StatusCode = HttpStatusCode.Forbidden,
+            },
+            "access denied" => new RpcException(
+                RpcException.StatusCode.PermissionDenied,
+                sensitive,
+                null
+            ),
+            "remote failure" => new ActivityFailedException(
+                new InvalidOperationException(sensitive)
+            ),
+            _ => new JsonException(sensitive),
+        };
+        var client = new Mock<ITemporalClient>();
+        var handle = new Mock<ActivityHandle>(client.Object, "activity", "accepted-run");
+        handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ThrowsAsync(error);
+        client
+            .Setup(c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                )
+            )
+            .ReturnsAsync(handle.Object);
+        using var protocol = new TemporalProtocol(
+            Config,
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(5),
+            client.Object
+        );
+        var failure = Assert.Throws<InvalidOperationException>(() =>
+            protocol.Transact(new() { Body = sensitive })
+        )!;
+        Assert.That(
+            failure.Message,
+            Does.Contain("result failed").And.Contain(expected).And.Contain("RunId=accepted-run")
+        );
+        Assert.That(failure.ToString(), Does.Not.Contain(sensitive));
+        client.Verify(
+            c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                ),
+            Times.Once
+        );
+    }
+
+    [Test]
+    public async Task ExpiredStartAcknowledgementIsNeverPolledOrReplayed()
+    {
+        var pending = new TaskCompletionSource<ActivityHandle>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var client = new Mock<ITemporalClient>();
+        StartActivityOptions? sent = null;
+        client
+            .Setup(c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                )
+            )
+            .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
+                (_, _, options) => sent = options
+            )
+            .Returns(pending.Task);
+        using var protocol = new TemporalProtocol(
+            Config,
+            NullLogger.Instance,
+            TimeSpan.FromMilliseconds(100),
+            client.Object
+        );
+        var timeout = Assert.ThrowsAsync<TimeoutException>(async () =>
+            await Task.Run(() => protocol.Transact(new())).WaitAsync(TimeSpan.FromSeconds(5))
+        )!;
+        Assert.That(
+            timeout.Message,
+            Does.Contain("start acknowledgement").And.Contain(sent!.Id).And.Contain("RunId=unknown")
+        );
+        protocol.Dispose();
+        var handle = new Mock<ActivityHandle>(client.Object, sent!.Id, "late-run");
+        pending.SetResult(handle.Object);
+        await pending.Task;
+        handle.Verify(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()), Times.Never);
+        client.Verify(
+            c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                ),
+            Times.Once
+        );
+        Assert.Throws<ObjectDisposedException>(() => protocol.Transact(new()));
+    }
+
+    [Test]
+    public void InvalidWireEncodingFailsDuringDecodeWithoutExposingPayload()
+    {
+        var payload = new Payload { Data = ByteString.CopyFromUtf8("private-result") };
+        payload.Metadata["encoding"] = ByteString.CopyFromUtf8("unknown/encoding");
+        var client = new Mock<ITemporalClient>();
+        var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
+        handle
+            .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
+            .ReturnsAsync(new RawValue(payload));
+        client
+            .Setup(c =>
+                c.StartActivityAsync(
+                    "Echo",
+                    It.IsAny<IReadOnlyCollection<object?>>(),
+                    It.IsAny<StartActivityOptions>()
+                )
+            )
+            .ReturnsAsync(handle.Object);
+        using var protocol = new TemporalProtocol(
+            Config,
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(5),
+            client.Object
+        );
+        var failure = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
+        Assert.That(failure.Message, Does.Contain("decode failed").And.Contain("RunId=run"));
+        Assert.That(failure.ToString(), Does.Not.Contain("private-result"));
     }
 }

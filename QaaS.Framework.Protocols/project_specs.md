@@ -14,7 +14,7 @@ Runner (sessions/actions) and Mocker (servers and stub I/O).
 
 ## Implementations
 
-`Kafka`, `RabbitMq`, `Http`, `Grpc`, `MsSql`, `PostgreSql`, `Oracle`,
+`Kafka`, `RabbitMq`, `Http`, `Grpc`, `Temporal`, `MsSql`, `PostgreSql`, `Oracle`,
 `Trino`, `Redis`, `MongoDb`, `Elastic`, `Prometheus`, `S3`, `Sftp`,
 `Socket`, `IbmMq`, plus the `Mocker` proxy that the Runner uses to talk
 to a paired mocker control plane.
@@ -22,19 +22,15 @@ to a paired mocker control plane.
 ## Factories
 
 `ReaderFactory`, `SenderFactory`, `TransactorFactory`, `FetcherFactory`,
-chunk variants. Keyed by `SerializationType` plus protocol-specific
-config record. Always null-safe.
+chunk variants. `TransactorFactory` selects HTTP, gRPC or Temporal from the concrete `ITransactorConfig` type.
 
 ## Forbidden in this project
 
 - Tight coupling to specific YAML shapes — let Configurations + DataAnnotations
   do the validation.
-- Holding connections open across executions — every connection is owned
-  by its `IConnectable` instance and disposed at end-of-scope.
-- Sync-over-async — protocols are async-first.
+- Holding clients across executions. A Temporal transactor shares its clients across one action and releases its owned S3 client on disposal.
+- Blocking inside the asynchronous Temporal implementation. The single synchronous boundary is the existing `ITransactor.Transact` entry point.
 
 ## Tests
 
-`QaaS.Framework.Protocols.Tests` — covers factory selection, lifecycle,
-and a representative subset of round-trips (heavier integration tests
-live downstream in `QaaS.Runner.E2ETests`).
+`QaaS.Framework.Protocols.Tests` covers factory selection, lifecycle, and protocol round trips. Its [Temporal fixture](../QaaS.Framework.Protocols.Tests/ProtocolsTests/TemporalProtocolTests.cs) covers argument and result types, correlation, signing configuration, and local and remote failures.

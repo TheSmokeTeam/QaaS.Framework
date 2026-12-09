@@ -55,7 +55,7 @@ The solution is split into focused NuGet packages (SDK, protocols, policies, con
 
 ### [QaaS.Framework.Protocols](./QaaS.Framework.Protocols/)
 - Factories for protocol abstractions: `IReader`, `ISender`, `ITransactor`, `IFetcher`, chunked variants.
-- Protocol implementations for messaging, storage, SQL, HTTP, gRPC, and observability systems.
+- Protocol implementations for messaging, storage, SQL, HTTP, gRPC, Temporal standalone activities, and observability systems.
 - Includes object-name generation strategies and protocol-specific configuration objects.
 
 ### [QaaS.Framework.Policies](./QaaS.Framework.Policies/)
@@ -83,7 +83,7 @@ Supported protocol families in `QaaS.Framework.Protocols`:
 | Family | Implementations |
 |---|---|
 | Messaging / Queueing | RabbitMQ, Kafka, IBM MQ |
-| HTTP / RPC | HTTP, gRPC |
+| Request / response | HTTP, gRPC, Temporal standalone activities |
 | Databases | PostgreSQL, Oracle, MSSQL, Trino, MongoDB, Redis |
 | Search / Monitoring | Elasticsearch, Prometheus |
 | File / Storage | S3, SFTP, Socket |

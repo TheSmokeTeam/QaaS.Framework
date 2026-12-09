@@ -5,6 +5,7 @@
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <PackageId>QaaS.Framework.Protocols</PackageId>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
         <Authors>SmokeTeam</Authors>
         <Description>Protocol integrations for QaaS communication layers.</Description>
         <RepositoryType>git</RepositoryType>

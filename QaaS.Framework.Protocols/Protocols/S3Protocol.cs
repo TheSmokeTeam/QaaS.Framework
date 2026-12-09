@@ -1,4 +1,3 @@
-using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.S3;
@@ -409,15 +408,7 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
                 _senderConfig.StorageBucket,
                 _senderConfig.ServiceURL
             );
-            var s3Client = new AmazonS3Client(
-                _senderConfig.AccessKey,
-                _senderConfig.SecretKey,
-                new AmazonS3Config
-                {
-                    ServiceURL = _senderConfig.ServiceURL,
-                    ForcePathStyle = _senderConfig.ForcePathStyle,
-                }
-            );
+            var s3Client = S3Client.CreateAwsClient(_senderConfig);
             _s3Client = new S3Client(s3Client, _logger, _senderConfig.Retries);
         }
 
@@ -429,15 +420,7 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
                 _readerConfig.ServiceURL
             );
             _s3Client = new S3Client(
-                new AmazonS3Client(
-                    _readerConfig.AccessKey,
-                    _readerConfig.SecretKey,
-                    new AmazonS3Config
-                    {
-                        ServiceURL = _readerConfig.ServiceURL,
-                        ForcePathStyle = _readerConfig.ForcePathStyle,
-                    }
-                ),
+                S3Client.CreateAwsClient(_readerConfig),
                 _logger,
                 _readerConfig.MaximumRetryCount
             );
