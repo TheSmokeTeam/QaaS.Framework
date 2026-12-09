@@ -25,20 +25,8 @@ public static class TransactorFactory
         {
             HttpTransactorConfig config => new HttpProtocol(config, logger, timeOut),
             GrpcTransactorConfig config => new GrpcProtocol(config, logger, timeOut),
-            _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
-        };
-    }
-
-    public static IAsyncTransactor CreateAsyncTransactor(
-        ITransactorConfig type,
-        ILogger logger,
-        TimeSpan timeOut
-    )
-    {
-        return type switch
-        {
             TemporalTransactorConfig config => new TemporalProtocol(config, logger, timeOut),
-            _ => throw new InvalidOperationException($"Async protocol type {type.GetType().Name} is not supported")
+            _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };
     }
 }

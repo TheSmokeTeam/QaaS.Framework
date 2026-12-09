@@ -14,7 +14,7 @@ using QaaS.Framework.Serialization;
 
 namespace QaaS.Framework.Protocols.Protocols;
 
-public sealed class TemporalProtocol : IAsyncTransactor, IAsyncConnectable, IAsyncDisposable
+public sealed class TemporalProtocol : ITransactor, IConnectable, IDisposable
 {
     private readonly TemporalTransactorConfig _configuration;
     private readonly ILogger _logger;
@@ -37,7 +37,9 @@ public sealed class TemporalProtocol : IAsyncTransactor, IAsyncConnectable, IAsy
 
     public SerializationType? GetOutputCommunicationSerializationType() => null;
 
-    public async Task ConnectAsync(CancellationToken cancellationToken = default)
+    public void Connect() => ConnectAsyncCore(CancellationToken.None).GetAwaiter().GetResult();
+
+    private async Task ConnectAsyncCore(CancellationToken cancellationToken)
     {
         if (_client is not null)
             return;
@@ -85,15 +87,17 @@ public sealed class TemporalProtocol : IAsyncTransactor, IAsyncConnectable, IAsy
         }
     }
 
-    public Task DisconnectAsync(CancellationToken cancellationToken = default)
+    public void Disconnect()
     {
         _client = null;
         _s3Client?.Dispose();
         _s3Client = null;
-        return Task.CompletedTask;
     }
 
-    public async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(
+    public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend) =>
+        TransactAsyncCore(dataToSend, CancellationToken.None).GetAwaiter().GetResult();
+
+    private async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsyncCore(
         Data<object> dataToSend,
         CancellationToken cancellationToken = default
     )
@@ -167,7 +171,7 @@ public sealed class TemporalProtocol : IAsyncTransactor, IAsyncConnectable, IAsy
         }
     }
 
-    public async ValueTask DisposeAsync() => await DisconnectAsync();
+    public void Dispose() => Disconnect();
 
     private CancellationTokenSource CreateWaitCancellation(CancellationToken callerCancellationToken)
     {

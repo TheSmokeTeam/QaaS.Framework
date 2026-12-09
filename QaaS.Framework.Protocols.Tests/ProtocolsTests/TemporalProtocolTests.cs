@@ -18,9 +18,9 @@ public class TemporalProtocolTests
     };
 
     [Test]
-    public void Factory_CreatesTemporalProtocolThroughAsyncContracts()
+    public void Factory_CreatesTemporalProtocolThroughSyncContracts()
     {
-        var protocol = TransactorFactory.CreateAsyncTransactor(
+        var protocol = TransactorFactory.CreateTransactor(
             Config(),
             Globals.Logger,
             TimeSpan.FromSeconds(15)
@@ -29,18 +29,11 @@ public class TemporalProtocolTests
         Assert.Multiple(() =>
         {
             Assert.That(protocol, Is.TypeOf<TemporalProtocol>());
-            Assert.That(protocol, Is.AssignableTo<IAsyncTransactor>());
-            Assert.That(protocol, Is.AssignableTo<IAsyncConnectable>());
+            Assert.That(protocol, Is.AssignableTo<ITransactor>());
+            Assert.That(protocol, Is.AssignableTo<IConnectable>());
             Assert.That(protocol.GetInputCommunicationSerializationType(), Is.Null);
             Assert.That(protocol.GetOutputCommunicationSerializationType(), Is.Null);
         });
-    }
-
-    [Test]
-    public void SyncFactory_RejectsTemporalConfigurationInsteadOfBlockingAsyncProtocol()
-    {
-        Assert.Throws<InvalidOperationException>(() =>
-            TransactorFactory.CreateTransactor(Config(), Globals.Logger, TimeSpan.FromSeconds(15)));
     }
 
     [Test]
@@ -48,7 +41,6 @@ public class TemporalProtocolTests
     {
         var protocol = new TemporalProtocol(Config(), Globals.Logger, TimeSpan.FromSeconds(15));
 
-        Assert.ThrowsAsync<InvalidOperationException>(async () =>
-            await protocol.TransactAsync(new(), CancellationToken.None));
+        Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()));
     }
 }

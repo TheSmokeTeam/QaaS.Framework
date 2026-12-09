@@ -6,9 +6,7 @@ Protocol abstractions and 15+ reference implementations covering
 messaging, RDBMS, NoSQL, observability, and file-transfer back-ends.
 Consumed by Runner (sessions/actions) and Mocker (servers + stub I/O).
 Every concrete protocol owns its own connection lifecycle via
-`IConnectable` or `IAsyncConnectable` when the dependency is async-only.
-- `IAsyncConnectable.cs` — async `ConnectAsync()` / `DisconnectAsync()` for
-  protocols whose SDK is natively asynchronous.
+`IConnectable`.
 
 ## Key types / files
 
@@ -18,7 +16,6 @@ Abstractions (`Protocols/`):
 - `IReader.cs` — single-message consume with timeout.
 - `ISender.cs` — single-message publish.
 - `ITransactor.cs` — sync request → response.
-- `IAsyncTransactor.cs` — async request → response without sync-over-async.
 - `IFetcher.cs` — historical / range collection.
 - `IChunkReader.cs`, `IChunkSender.cs` — batch variants.
 
@@ -39,9 +36,8 @@ Other: `ConfigurationObjects/`, `Extentions/`, `Utils/`.
 - Each protocol implements only the abstraction(s) it can support.
 - Connections are owned by the protocol instance and disposed at
   end-of-scope; `await using` for `IAsyncDisposable`.
-- Async-first throughout — no sync-over-async.
-- Async protocols implement `IAsyncConnectable` and `IAsyncTransactor`; the
-  synchronous contracts remain available for existing protocols.
+- Protocols expose the existing synchronous contracts; SDK-specific async calls
+  are bridged inside the protocol implementation when required.
 - Factories key on `SerializationType` plus protocol-specific config
   records; `null` config in → `null` out.
 - Validation is delegated to `Configurations` + DataAnnotations on the
@@ -50,12 +46,12 @@ Other: `ConfigurationObjects/`, `Extentions/`, `Utils/`.
 ## Forbidden
 
 - Holding connections open across executions.
-- Sync-over-async (`.Result`, `.Wait()`, `GetAwaiter().GetResult()`).
+- Exposing a second protocol abstraction for an SDK-specific async implementation.
 - `new HttpClient()` per call — use `IHttpClientFactory`.
 - Tight coupling to specific YAML shapes inside protocol code.
 - Throwing from factories on `null` — return `null`.
-- Implementing a new protocol without `Connect`/`Disconnect`, or without
-  `ConnectAsync`/`DisconnectAsync` when its dependency is async-only.
+- Implementing a new protocol without `Connect`/`Disconnect` when it owns a
+  connection lifecycle.
 
 ## Tests
 
