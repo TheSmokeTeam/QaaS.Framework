@@ -35,6 +35,12 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     // The action and each unfinished SDK operation hold one reference to the shared storage client.
     private int _owners = 1;
 
+    /// <summary>Validates the action settings and creates its shared Temporal client and optional S3 client.</summary>
+    /// <param name="config">Service, activity, and external storage settings for this action.</param>
+    /// <param name="logger">Receives execution IDs and lifecycle events.</param>
+    /// <param name="timeout">Local budget applied separately to start acknowledgement and result polling.</param>
+    /// <param name="createClient">Optional internal factory for constructing a client from the configured options.
+    /// The default SDK factory defers connecting until the first activity call.</param>
     internal TemporalProtocol(
         TemporalTransactorConfig config,
         ILogger logger,
@@ -100,6 +106,9 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend) =>
         TransactAsync(dataToSend).GetAwaiter().GetResult();
 
+    /// <summary>Starts one activity with a unique ID, waits on its accepted handle, and correlates the result to the input.</summary>
+    /// <remarks>A local timeout or shutdown interrupts the wait. An unacknowledged start is never replayed,
+    /// and an accepted execution continues under its remote timeout.</remarks>
     private async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(
         Data<object> input
     )
@@ -217,6 +226,9 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         }
     }
 
+    /// <summary>Converts a retrieved Temporal result into the body exposed to QaaS assertions.</summary>
+    /// <returns>A byte array for binary data, a string for JSON text, null for null or void results,
+    /// or a <see cref="JsonElement"/> for other JSON values.</returns>
     internal static object? Decode(IRawValue? raw)
     {
         if (raw == null)
@@ -233,6 +245,8 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             : result;
     }
 
+    /// <summary>Classifies nested activity, timeout, S3 and RPC failures for diagnostics.</summary>
+    /// <remarks>Uses exception types and status codes because remote messages can contain payloads or credentials.</remarks>
     private static string FailureCause(Exception error)
     {
         for (Exception? e = error; e != null; e = e.InnerException)
@@ -252,12 +266,14 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             : $"payload conversion or transport: {error.GetType().Name}";
     }
 
+    /// <summary>Disposes one invocation's local cancellation source and releases its storage reference after SDK I/O finishes.</summary>
     private void Release(CancellationTokenSource cancel)
     {
         cancel.Dispose();
         ReleaseStorage();
     }
 
+    /// <summary>Drops one ownership reference. The last action or SDK operation to release it disposes the shared S3 client.</summary>
     private void ReleaseStorage()
     {
         if (Interlocked.Decrement(ref _owners) == 0)
