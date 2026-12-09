@@ -122,6 +122,31 @@ public class TemporalProtocolTests
         }
     }
 
+    [Test]
+    public void ExplicitRegionAllowsStorageConstructionAndDisposalWithoutNetworkAccess()
+    {
+        var config = Config with
+        {
+            S3 = new()
+            {
+                ServiceURL = "http://127.0.0.1:1",
+                AccessKey = "local",
+                SecretKey = "local",
+                StorageBucket = "test",
+                Region = "eu-central-1",
+            },
+        };
+        var transactor = TransactorFactory.CreateTransactor(
+            config,
+            NullLogger.Instance,
+            TimeSpan.FromSeconds(1)
+        );
+
+        ((IDisposable)transactor).Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => transactor.Transact(new()));
+    }
+
     [TestCase(null)]
     [TestCase("")]
     [TestCase("  ")]
