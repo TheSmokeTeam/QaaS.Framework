@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects;
 using QaaS.Framework.Protocols.ConfigurationObjects.Grpc;
 using QaaS.Framework.Protocols.ConfigurationObjects.Http;
+using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
 namespace QaaS.Framework.Protocols.Protocols.Factories;
 
 /// <summary>
@@ -23,6 +24,7 @@ public static class TransactorFactory
         return type switch
         {
             HttpTransactorConfig config => new HttpProtocol(config, logger, timeOut),
+            TemporalTransactorConfig config => new TemporalProtocol(config, logger, timeOut),
             GrpcTransactorConfig config => new GrpcProtocol(config, logger, timeOut),
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };

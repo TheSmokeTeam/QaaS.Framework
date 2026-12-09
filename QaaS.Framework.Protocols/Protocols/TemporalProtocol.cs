@@ -1,0 +1,281 @@
+using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
+using Amazon.S3;
+using Microsoft.Extensions.Logging;
+using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
+using QaaS.Framework.SDK.Session.DataObjects;
+using QaaS.Framework.SDK.Session.MetaDataObjects;
+using QaaS.Framework.Serialization;
+using Temporalio.Api.Enums.V1;
+using Temporalio.Client;
+using Temporalio.Converters;
+using Temporalio.Exceptions;
+using Temporalio.Extensions.Aws.S3Driver;
+using Temporalio.Extensions.Aws.S3Driver.AwsSdk;
+
+namespace QaaS.Framework.Protocols.Protocols;
+
+/// <summary>Starts a standalone activity and waits for the result of that execution.</summary>
+public sealed class TemporalProtocol : ITransactor, IDisposable
+{
+    private readonly ITemporalClient _client;
+    private readonly AmazonS3Client? _storage;
+    private readonly ILogger _logger;
+    private readonly string _activity;
+    private readonly string _queue;
+    private readonly TimeSpan _remoteTimeout;
+    private readonly TimeSpan _timeout;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly object _lifetime = new();
+    private bool _disposed;
+    private int _operations;
+
+    internal TemporalProtocol(
+        TemporalTransactorConfig config,
+        ILogger logger,
+        TimeSpan timeout,
+        ITemporalClient? client = null
+    )
+    {
+        Validator.ValidateObject(config, new(config), validateAllProperties: true);
+        if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(
+                nameof(timeout),
+                "Temporal TimeoutMs must be positive and fit an Int32."
+            );
+        _logger = logger;
+        _activity = config.ActivityName!;
+        _queue = config.TaskQueue!;
+        _remoteTimeout = TimeSpan.FromMilliseconds(config.ScheduleToCloseTimeoutMs!.Value);
+        _timeout = timeout;
+        var converter = DataConverter.Default;
+        if (config.S3 is { } s3)
+        {
+            Validator.ValidateObject(s3, new(s3), validateAllProperties: true);
+            _storage = new AmazonS3Client(
+                s3.AccessKey,
+                s3.SecretKey,
+                new AmazonS3Config
+                {
+                    ServiceURL = s3.ServiceURL,
+                    AuthenticationRegion = s3.Region,
+                    ForcePathStyle = s3.ForcePathStyle,
+                }
+            );
+        }
+        try
+        {
+            if (_storage != null)
+                converter = converter with
+                {
+                    ExternalStorage = new ExternalStorage(
+                        new S3StorageDriver(
+                            new AwsSdkS3StorageDriverClient(_storage),
+                            config.S3!.StorageBucket!
+                        )
+                    ),
+                };
+            _client =
+                client
+                ?? TemporalClient.CreateLazy(
+                    new(config.TargetHost!)
+                    {
+                        Namespace = config.Namespace!,
+                        DataConverter = converter,
+                    }
+                );
+        }
+        catch
+        {
+            _storage?.Dispose();
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public SerializationType? GetInputCommunicationSerializationType() => SerializationType.Json;
+
+    /// <inheritdoc />
+    public SerializationType? GetOutputCommunicationSerializationType() => SerializationType.Json;
+
+    /// <inheritdoc />
+    public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend) =>
+        TransactAsync(dataToSend).GetAwaiter().GetResult();
+
+    private async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(
+        Data<object> input
+    )
+    {
+        var id = Guid.NewGuid().ToString();
+        var started = DateTime.UtcNow;
+        string? runId = null;
+        var stage = "start";
+        CancellationTokenSource cancel;
+        lock (_lifetime)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            cancel = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            _operations++;
+        }
+        Task? pending = null;
+        try
+        {
+            cancel.CancelAfter(_timeout);
+            _logger.LogInformation(
+                "Starting Temporal activity {ActivityName} with ID {ActivityId}",
+                _activity,
+                id
+            );
+            var start = _client.StartActivityAsync(
+                _activity,
+                [input.Body],
+                new(id, _queue)
+                {
+                    ScheduleToCloseTimeout = _remoteTimeout,
+                    IdReusePolicy = ActivityIdReusePolicy.RejectDuplicate,
+                    Rpc = new() { CancellationToken = cancel.Token, Retry = false },
+                }
+            );
+            pending = start;
+            var handle = await start.WaitAsync(cancel.Token).ConfigureAwait(false);
+            runId = handle.RunId;
+            stage = "result";
+            _logger.LogInformation(
+                "Accepted Temporal activity {ActivityId}, run {RunId}",
+                id,
+                runId
+            );
+            // The local result budget starts at acceptance. Cancelling a poll leaves the remote execution running.
+            cancel.CancelAfter(_timeout);
+            var read = handle.GetResultAsync<IRawValue?>(
+                new() { CancellationToken = cancel.Token }
+            );
+            pending = read;
+            var raw = await read.WaitAsync(cancel.Token).ConfigureAwait(false);
+            stage = "decode";
+            var result = Decode(raw);
+            var identity = new Temporal(id, runId);
+            var request = input.CloneDetailed(started) with
+            {
+                MetaData = (input.MetaData ?? new()) with { Temporal = identity },
+            };
+            return new(
+                request,
+                new()
+                {
+                    Body = result,
+                    Timestamp = DateTime.UtcNow,
+                    MetaData = new() { Temporal = identity },
+                }
+            );
+        }
+        catch (Exception e)
+            when (cancel.IsCancellationRequested
+                && (e is OperationCanceledException || e is RpcException)
+            )
+        {
+            var phase = stage == "start" ? "start acknowledgement" : stage;
+            var reason = _shutdown.IsCancellationRequested
+                ? "local shutdown interrupted"
+                : "local wait expired for";
+            throw new TimeoutException(
+                $"Temporal {reason} {phase}. ActivityId={id}, RunId={runId ?? "unknown"}. Remote outcome unknown."
+            );
+        }
+        catch (Exception e)
+        {
+            var outcome =
+                stage == "start"
+                && e
+                    is RpcException
+                    {
+                        Code: RpcException.StatusCode.Unavailable
+                            or RpcException.StatusCode.DeadlineExceeded
+                            or RpcException.StatusCode.Unknown
+                    }
+                    ? " Start acknowledgement uncertain; remote outcome unknown."
+                    : "";
+            // Remote exception messages can include worker payloads, S3 keys and credentials.
+            throw new InvalidOperationException(
+                $"Temporal {stage} failed ({FailureCause(e)}). ActivityId={id}, RunId={runId ?? "unknown"}.{outcome}"
+            );
+        }
+        finally
+        {
+            // External storage I/O may outlive RPC cancellation. Keep its client alive until that operation finishes.
+            if (pending is { IsCompleted: false })
+                _ = pending.ContinueWith(
+                    t =>
+                    {
+                        _ = t.Exception;
+                        Release(cancel);
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                );
+            else
+                Release(cancel);
+        }
+    }
+
+    internal static object? Decode(IRawValue? raw)
+    {
+        if (raw == null)
+            return null;
+        var binary =
+            raw.Payload.Metadata.TryGetValue("encoding", out var encoding)
+            && encoding.ToStringUtf8() == "binary/plain";
+        var result = DataConverter.Default.PayloadConverter.ToValue(
+            raw.Payload,
+            binary ? typeof(byte[]) : typeof(object)
+        );
+        return result is JsonElement { ValueKind: JsonValueKind.String } text
+            ? text.GetString()
+            : result;
+    }
+
+    private static string FailureCause(Exception error)
+    {
+        for (Exception? e = error; e != null; e = e.InnerException)
+        {
+            if (e is TimeoutFailureException remote)
+                return $"remote activity timeout: {remote.TimeoutType}";
+            if (e is AmazonS3Exception s3)
+                return $"S3 storage: HTTP {(int)s3.StatusCode}";
+            if (e is RpcException rpc)
+                return $"service RPC: {rpc.Code}";
+            if (e is ApplicationFailureException)
+                return "remote activity application failure";
+        }
+
+        return error is ActivityFailedException
+            ? "remote activity failure"
+            : $"payload conversion or transport: {error.GetType().Name}";
+    }
+
+    private void Release(CancellationTokenSource cancel)
+    {
+        cancel.Dispose();
+        lock (_lifetime)
+        {
+            if (--_operations == 0 && _disposed)
+                _storage?.Dispose();
+        }
+    }
+
+    /// <summary>Interrupts local waits. Accepted remote activities continue under their Temporal timeouts.</summary>
+    public void Dispose()
+    {
+        lock (_lifetime)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _shutdown.Cancel();
+            _shutdown.Dispose();
+            if (_operations == 0)
+                _storage?.Dispose();
+        }
+    }
+}
