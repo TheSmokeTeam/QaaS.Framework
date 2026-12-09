@@ -4,6 +4,7 @@ using System.Net;
 using System.Text.Json;
 using Amazon.S3;
 using Google.Protobuf;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using QaaS.Framework.Configurations.CommonConfigurationObjects;
@@ -56,6 +57,16 @@ public class TemporalProtocolTests
             It.IsAny<StartActivityOptions>()
         );
 
+    private static readonly Expression<Func<ActivityHandle, Task<IRawValue?>>> ReadResult =
+        handle => handle.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>());
+
+    /// <summary>Reads the options sent by a test that expects exactly one activity start.</summary>
+    private static StartActivityOptions SentStartOptions(Mock<ITemporalClient> client) =>
+        client
+            .Invocations.SelectMany(call => call.Arguments)
+            .OfType<StartActivityOptions>()
+            .Single();
+
     /// <summary>Creates an accepted execution whose result, failure, or cancellation each test controls.</summary>
     private static (Mock<ITemporalClient> Client, Mock<ActivityHandle> Handle) AcceptEcho(
         string runId
@@ -70,8 +81,9 @@ public class TemporalProtocolTests
     /// <summary>Runs the production transactor against the test's SDK client and local wait budget.</summary>
     private static TemporalProtocol CreateProtocol(
         Mock<ITemporalClient> client,
-        TimeSpan timeout
-    ) => new(Config, NullLogger.Instance, timeout, _ => client.Object);
+        TimeSpan timeout,
+        ILogger? logger = null
+    ) => new(Config, logger ?? NullLogger.Instance, timeout, _ => client.Object);
 
     [Test]
     public void FactoryBuildsWithoutContactingTheWorker()
@@ -239,31 +251,30 @@ public class TemporalProtocolTests
     )
     {
         var client = new Mock<ITemporalClient>();
-        StartActivityOptions? captured = null;
-        client
-            .Setup(StartEcho)
-            .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
-                (_, _, opts) => captured = opts
-            )
-            .ThrowsAsync(new RpcException(status, "sensitive contents", null));
-        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(2));
+        client.Setup(StartEcho).ThrowsAsync(new RpcException(status, "sensitive contents", null));
+        var logger = new CollectingLogger();
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(2), logger);
         var ex = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = "sensitive input" })
         )!;
+        var captured = SentStartOptions(client);
         Assert.Multiple(() =>
         {
             Assert.That(
+                logger.Entries.Single(e => e.Level == LogLevel.Error).Message,
+                Does.Contain(status.ToString()).And.Contain(captured.Id).And.Contain("unknown")
+            );
+            Assert.That(logger.Entries.Select(e => e.Message), Has.None.Contains("sensitive"));
+            Assert.That(
                 ex.Message,
-                Does.Contain("start failed")
-                    .And.Contain(status.ToString())
-                    .And.Contain(captured!.Id)
+                Does.Contain("start failed").And.Contain(status.ToString()).And.Contain(captured.Id)
             );
             Assert.That(ex.ToString(), Does.Not.Contain("sensitive"));
             Assert.That(
                 ex.Message.Contains("Start acknowledgement uncertain"),
                 Is.EqualTo(uncertain)
             );
-            Assert.That(captured!.IdReusePolicy, Is.EqualTo(ActivityIdReusePolicy.RejectDuplicate));
+            Assert.That(captured.IdReusePolicy, Is.EqualTo(ActivityIdReusePolicy.RejectDuplicate));
             Assert.That(captured.Rpc!.Retry, Is.False);
         });
         client.Verify(StartEcho, Times.Once);
@@ -287,9 +298,7 @@ public class TemporalProtocolTests
                     Assert.That(args.Single(), Is.SameAs(input.Body));
                     ids.Add(opts.Id!);
                     var handle = new Mock<ActivityHandle>(client.Object, opts.Id, "accepted-run");
-                    handle
-                        .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
-                        .ReturnsAsync((IRawValue?)null);
+                    handle.Setup(ReadResult).ReturnsAsync((IRawValue?)null);
                     return Task.FromResult(handle.Object);
                 }
             );
@@ -309,6 +318,48 @@ public class TemporalProtocolTests
             });
         }
         Assert.That(ids.Distinct().Count(), Is.EqualTo(2));
+    }
+
+    [Test]
+    public void LifecycleLogsCorrelateAnActivityWithoutLoggingItsPayloads()
+    {
+        var (client, handle) = AcceptEcho("logged-run");
+        handle
+            .Setup(ReadResult)
+            .ReturnsAsync(DataConverter.Default.PayloadConverter.ToRawValue("private-result"));
+        var logger = new CollectingLogger();
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5), logger);
+        var (request, _) = protocol.Transact(new() { Body = "private-input" });
+        var id = request.MetaData!.Temporal!.ActivityId;
+        var events = logger
+            .Entries.Where(entry => entry.Level == LogLevel.Information)
+            .Select(entry => entry.Message)
+            .ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(events, Has.Length.EqualTo(3));
+            Assert.That(
+                events[0],
+                Does.Contain("Starting Temporal activity")
+                    .And.Contain(Config.ActivityName)
+                    .And.Contain(Config.TaskQueue)
+                    .And.Contain(id)
+            );
+            Assert.That(
+                events[1],
+                Does.Contain("waiting for result").And.Contain(id).And.Contain("logged-run")
+            );
+            Assert.That(
+                events[2],
+                Does.Contain("Completed Temporal activity")
+                    .And.Contain(id)
+                    .And.Contain("logged-run")
+            );
+            Assert.That(
+                logger.Entries.Select(entry => entry.Message),
+                Has.None.Contains("private-")
+            );
+        });
     }
 
     [Test]
@@ -336,14 +387,15 @@ public class TemporalProtocolTests
         var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var (client, handle) = AcceptEcho("run");
         handle
-            .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
+            .Setup(ReadResult)
             .Returns<RpcOptions>(async rpc =>
             {
                 polling.SetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, rpc.CancellationToken!.Value);
                 return null;
             });
-        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(30));
+        var logger = new CollectingLogger();
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(30), logger);
         var invocation = Task.Run(() => protocol.Transact(new()));
         await polling.Task.WaitAsync(TimeSpan.FromSeconds(5));
         protocol.Dispose();
@@ -353,6 +405,10 @@ public class TemporalProtocolTests
         Assert.That(
             ex!.Message,
             Does.Contain("local shutdown interrupted result").And.Contain("RunId=run")
+        );
+        Assert.That(
+            logger.Entries.Single(e => e.Level == LogLevel.Warning).Message,
+            Does.Contain("local shutdown interrupted result").And.Contain("run")
         );
         handle.Verify(h => h.CancelAsync(It.IsAny<ActivityCancelOptions>()), Times.Never);
     }
@@ -428,7 +484,7 @@ public class TemporalProtocolTests
             _ => new JsonException(sensitive),
         };
         var (client, handle) = AcceptEcho("accepted-run");
-        handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ThrowsAsync(error);
+        handle.Setup(ReadResult).ThrowsAsync(error);
         using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5));
         var failure = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = sensitive })
@@ -446,26 +502,21 @@ public class TemporalProtocolTests
     {
         var pending = new TaskCompletionSource<ActivityHandle>();
         var client = new Mock<ITemporalClient>();
-        StartActivityOptions? sent = null;
-        client
-            .Setup(StartEcho)
-            .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
-                (_, _, options) => sent = options
-            )
-            .Returns(pending.Task);
+        client.Setup(StartEcho).Returns(pending.Task);
         using var protocol = CreateProtocol(client, TimeSpan.FromMilliseconds(100));
         var timeout = Assert.ThrowsAsync<TimeoutException>(async () =>
             await Task.Run(() => protocol.Transact(new())).WaitAsync(TimeSpan.FromSeconds(5))
         )!;
+        var sent = SentStartOptions(client);
         Assert.That(
             timeout.Message,
-            Does.Contain("start acknowledgement").And.Contain(sent!.Id).And.Contain("RunId=unknown")
+            Does.Contain("start acknowledgement").And.Contain(sent.Id).And.Contain("RunId=unknown")
         );
         protocol.Dispose();
-        var handle = new Mock<ActivityHandle>(client.Object, sent!.Id, "late-run");
+        var handle = new Mock<ActivityHandle>(client.Object, sent.Id, "late-run");
         pending.SetResult(handle.Object);
         await pending.Task;
-        handle.Verify(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()), Times.Never);
+        handle.Verify(ReadResult, Times.Never);
         client.Verify(StartEcho, Times.Once);
         Assert.Throws<ObjectDisposedException>(() => protocol.Transact(new()));
     }
@@ -479,9 +530,7 @@ public class TemporalProtocolTests
         if (encoding != null)
             payload.Metadata["encoding"] = ByteString.CopyFromUtf8(encoding);
         var (client, handle) = AcceptEcho("run");
-        handle
-            .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
-            .ReturnsAsync(new RawValue(payload));
+        handle.Setup(ReadResult).ReturnsAsync(new RawValue(payload));
         using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5));
         var failure = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
         Assert.That(failure.Message, Does.Contain("decode failed").And.Contain("RunId=run"));
@@ -536,7 +585,7 @@ public class TemporalProtocolTests
         var body = new object?[] { true, 3.5, null, new { values = new[] { "x", "y" } } };
         var raw = new RawValue(DataConverter.Default.PayloadConverter.ToPayload(body));
         var (client, handle) = AcceptEcho("run");
-        handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ReturnsAsync(raw);
+        handle.Setup(ReadResult).ReturnsAsync(raw);
         using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(1));
         var (input, output) = protocol.Transact(new() { Body = body });
         Assert.That(input.Body, Is.SameAs(body));

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
 using System.Text.Json;
 using Amazon.S3;
 using Microsoft.Extensions.Logging;
@@ -80,6 +81,15 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             _client = createClient(
                 new(config.TargetHost!) { Namespace = config.Namespace!, DataConverter = converter }
             );
+            _logger.LogDebug(
+                "Configured Temporal activity {ActivityName} in namespace {Namespace} on queue {TaskQueue} with local wait {LocalTimeout}, schedule-to-close timeout {ScheduleToCloseTimeout} and external storage enabled={ExternalStorageEnabled}",
+                _activity,
+                config.Namespace,
+                _queue,
+                _timeout,
+                _remoteTimeout,
+                _storage != null
+            );
         }
         catch
         {
@@ -114,6 +124,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     {
         var id = Guid.NewGuid().ToString();
         var started = DateTime.UtcNow;
+        var startTimestamp = Stopwatch.GetTimestamp();
         string? runId = null;
         var stage = "start";
         CancellationTokenSource cancel;
@@ -128,9 +139,10 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         {
             cancel.CancelAfter(_timeout);
             _logger.LogInformation(
-                "Starting Temporal activity {ActivityName} with ID {ActivityId}",
+                "Starting Temporal activity {ActivityName} with ID {ActivityId} on queue {TaskQueue}",
                 _activity,
-                id
+                id,
+                _queue
             );
             var start = _client.StartActivityAsync(
                 _activity,
@@ -147,7 +159,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             runId = handle.RunId;
             stage = "result";
             _logger.LogInformation(
-                "Accepted Temporal activity {ActivityId}, run {RunId}",
+                "Accepted Temporal activity {ActivityId}, run {RunId}, waiting for result",
                 id,
                 runId
             );
@@ -160,6 +172,12 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             var raw = await read.WaitAsync(cancel.Token).ConfigureAwait(false);
             stage = "decode";
             var result = Decode(raw);
+            _logger.LogInformation(
+                "Completed Temporal activity {ActivityId}, run {RunId}, after {ElapsedMs} ms",
+                id,
+                runId,
+                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds
+            );
             var identity = new Temporal(id, runId);
             var request = input.CloneDetailed(started) with
             {
@@ -185,7 +203,13 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                 ? "local shutdown interrupted"
                 : "local wait expired for";
             throw new TimeoutException(
-                $"Temporal {reason} {phase}. ActivityId={id}, RunId={runId ?? "unknown"}. Remote outcome unknown."
+                ReportFailure(
+                    LogLevel.Warning,
+                    $"{reason} {phase}",
+                    id,
+                    runId,
+                    " Remote outcome unknown."
+                )
             );
         }
         catch (Exception e)
@@ -194,16 +218,21 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                 stage == "start"
                 && e
                     is RpcException
-                {
-                    Code: RpcException.StatusCode.Unavailable
+                    {
+                        Code: RpcException.StatusCode.Unavailable
                             or RpcException.StatusCode.DeadlineExceeded
                             or RpcException.StatusCode.Unknown
-                }
+                    }
                     ? " Start acknowledgement uncertain; remote outcome unknown."
                     : "";
-            // Remote exception messages can include worker payloads, S3 keys and credentials.
             throw new InvalidOperationException(
-                $"Temporal {stage} failed ({FailureCause(e)}). ActivityId={id}, RunId={runId ?? "unknown"}.{outcome}"
+                ReportFailure(
+                    LogLevel.Error,
+                    $"{stage} failed ({FailureCause(e)})",
+                    id,
+                    runId,
+                    outcome
+                )
             );
         }
         finally
@@ -223,6 +252,27 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             else
                 Release(cancel);
         }
+    }
+
+    /// <summary>Logs the classified failure and returns its diagnostic without exposing the remote exception or payload.</summary>
+    private string ReportFailure(
+        LogLevel level,
+        string reason,
+        string activityId,
+        string? runId,
+        string outcome
+    )
+    {
+        var reportedRunId = runId ?? "unknown";
+        _logger.Log(
+            level,
+            "Temporal {FailureReason} for activity {ActivityId} (run {RunId}).{RemoteOutcome}",
+            reason,
+            activityId,
+            reportedRunId,
+            outcome
+        );
+        return $"Temporal {reason}. ActivityId={activityId}, RunId={reportedRunId}.{outcome}";
     }
 
     /// <summary>Converts a retrieved Temporal result into the body exposed to QaaS assertions.</summary>
