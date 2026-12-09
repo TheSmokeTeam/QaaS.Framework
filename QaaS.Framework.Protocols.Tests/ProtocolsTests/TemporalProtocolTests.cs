@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Linq.Expressions;
 using System.Net;
 using System.Text.Json;
 using Amazon.S3;
@@ -25,6 +26,8 @@ namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 
 public class TemporalProtocolTests
 {
+    private const string SigningRegion = "custom-signing-scope";
+
     private static TemporalTransactorConfig Config =>
         new()
         {
@@ -34,6 +37,41 @@ public class TemporalProtocolTests
             ActivityName = "Echo",
             ScheduleToCloseTimeoutMs = 3000,
         };
+
+    /// <summary>Supplies a validated loopback storage configuration with an explicit synthetic signing scope.</summary>
+    private static TemporalS3Config Storage =>
+        new()
+        {
+            ServiceURL = "http://127.0.0.1:1",
+            AccessKey = "local",
+            SecretKey = "local",
+            StorageBucket = "test",
+            Region = SigningRegion,
+        };
+
+    private static readonly Expression<Func<ITemporalClient, Task<ActivityHandle>>> StartEcho = c =>
+        c.StartActivityAsync(
+            "Echo",
+            It.IsAny<IReadOnlyCollection<object?>>(),
+            It.IsAny<StartActivityOptions>()
+        );
+
+    /// <summary>Creates an accepted execution whose result, failure, or cancellation each test controls.</summary>
+    private static (Mock<ITemporalClient> Client, Mock<ActivityHandle> Handle) AcceptEcho(
+        string runId
+    )
+    {
+        var client = new Mock<ITemporalClient>();
+        var handle = new Mock<ActivityHandle>(client.Object, "activity", runId);
+        client.Setup(StartEcho).ReturnsAsync(handle.Object);
+        return (client, handle);
+    }
+
+    /// <summary>Runs the production transactor against the test's SDK client and local wait budget.</summary>
+    private static TemporalProtocol CreateProtocol(
+        Mock<ITemporalClient> client,
+        TimeSpan timeout
+    ) => new(Config, NullLogger.Instance, timeout, _ => client.Object);
 
     [Test]
     public void FactoryBuildsWithoutContactingTheWorker()
@@ -125,17 +163,7 @@ public class TemporalProtocolTests
     [Test]
     public void ExplicitRegionAllowsStorageConstructionAndDisposalWithoutNetworkAccess()
     {
-        var config = Config with
-        {
-            S3 = new()
-            {
-                ServiceURL = "http://127.0.0.1:1",
-                AccessKey = "local",
-                SecretKey = "local",
-                StorageBucket = "test",
-                Region = "custom-signing-scope",
-            },
-        };
+        var config = Config with { S3 = Storage };
         var transactor = TransactorFactory.CreateTransactor(
             config,
             NullLogger.Instance,
@@ -153,17 +181,7 @@ public class TemporalProtocolTests
     [TestCase("two regions")]
     public void StorageRequiresAnExplicitSigningRegion(string? region)
     {
-        var config = Config with
-        {
-            S3 = new()
-            {
-                ServiceURL = "http://127.0.0.1:9000",
-                AccessKey = "local",
-                SecretKey = "local",
-                StorageBucket = "test",
-                Region = region,
-            },
-        };
+        var config = Config with { S3 = Storage with { Region = region } };
         var error = Assert.Throws<ValidationException>(() =>
             TransactorFactory.CreateTransactor(config, NullLogger.Instance, TimeSpan.FromSeconds(1))
         );
@@ -223,23 +241,12 @@ public class TemporalProtocolTests
         var client = new Mock<ITemporalClient>();
         StartActivityOptions? captured = null;
         client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
+            .Setup(StartEcho)
             .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
                 (_, _, opts) => captured = opts
             )
             .ThrowsAsync(new RpcException(status, "sensitive contents", null));
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(2),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(2));
         var ex = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = "sensitive input" })
         )!;
@@ -259,15 +266,7 @@ public class TemporalProtocolTests
             Assert.That(captured!.IdReusePolicy, Is.EqualTo(ActivityIdReusePolicy.RejectDuplicate));
             Assert.That(captured.Rpc!.Retry, Is.False);
         });
-        client.Verify(
-            c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                ),
-            Times.Once
-        );
+        client.Verify(StartEcho, Times.Once);
     }
 
     [Test]
@@ -281,13 +280,7 @@ public class TemporalProtocolTests
         };
         var ids = new List<string>();
         client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
+            .Setup(StartEcho)
             .Returns<string, IReadOnlyCollection<object?>, StartActivityOptions>(
                 (_, args, opts) =>
                 {
@@ -300,12 +293,7 @@ public class TemporalProtocolTests
                     return Task.FromResult(handle.Object);
                 }
             );
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(2),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(2));
         for (var i = 0; i < 2; i++)
         {
             var (request, response) = protocol.Transact(input);
@@ -346,8 +334,7 @@ public class TemporalProtocolTests
     public async Task DisposingAnActiveTransactionInterruptsOnlyTheLocalWait()
     {
         var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var client = new Mock<ITemporalClient>();
-        var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
+        var (client, handle) = AcceptEcho("run");
         handle
             .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
             .Returns<RpcOptions>(async rpc =>
@@ -356,21 +343,7 @@ public class TemporalProtocolTests
                 await Task.Delay(Timeout.InfiniteTimeSpan, rpc.CancellationToken!.Value);
                 return null;
             });
-        client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
-            .ReturnsAsync(handle.Object);
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(30),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(30));
         var invocation = Task.Run(() => protocol.Transact(new()));
         await polling.Task.WaitAsync(TimeSpan.FromSeconds(5));
         protocol.Dispose();
@@ -385,7 +358,7 @@ public class TemporalProtocolTests
     }
 
     [TestCase(null)]
-    [TestCase("custom-signing-scope")]
+    [TestCase(SigningRegion)]
     public void AwsClientUsesCallerEndpointAndOnlyTheExplicitSigningRegion(string? region)
     {
         var settings = new S3BucketConfig
@@ -454,24 +427,9 @@ public class TemporalProtocolTests
             ),
             _ => new JsonException(sensitive),
         };
-        var client = new Mock<ITemporalClient>();
-        var handle = new Mock<ActivityHandle>(client.Object, "activity", "accepted-run");
+        var (client, handle) = AcceptEcho("accepted-run");
         handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ThrowsAsync(error);
-        client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
-            .ReturnsAsync(handle.Object);
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(5),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5));
         var failure = Assert.Throws<InvalidOperationException>(() =>
             protocol.Transact(new() { Body = sensitive })
         )!;
@@ -480,15 +438,7 @@ public class TemporalProtocolTests
             Does.Contain("result failed").And.Contain(expected).And.Contain("RunId=accepted-run")
         );
         Assert.That(failure.ToString(), Does.Not.Contain(sensitive));
-        client.Verify(
-            c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                ),
-            Times.Once
-        );
+        client.Verify(StartEcho, Times.Once);
     }
 
     [Test]
@@ -498,23 +448,12 @@ public class TemporalProtocolTests
         var client = new Mock<ITemporalClient>();
         StartActivityOptions? sent = null;
         client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
+            .Setup(StartEcho)
             .Callback<string, IReadOnlyCollection<object?>, StartActivityOptions>(
                 (_, _, options) => sent = options
             )
             .Returns(pending.Task);
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromMilliseconds(100),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromMilliseconds(100));
         var timeout = Assert.ThrowsAsync<TimeoutException>(async () =>
             await Task.Run(() => protocol.Transact(new())).WaitAsync(TimeSpan.FromSeconds(5))
         )!;
@@ -527,15 +466,7 @@ public class TemporalProtocolTests
         pending.SetResult(handle.Object);
         await pending.Task;
         handle.Verify(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()), Times.Never);
-        client.Verify(
-            c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                ),
-            Times.Once
-        );
+        client.Verify(StartEcho, Times.Once);
         Assert.Throws<ObjectDisposedException>(() => protocol.Transact(new()));
     }
 
@@ -547,26 +478,11 @@ public class TemporalProtocolTests
         var payload = new Payload { Data = ByteString.CopyFromUtf8("private-result") };
         if (encoding != null)
             payload.Metadata["encoding"] = ByteString.CopyFromUtf8(encoding);
-        var client = new Mock<ITemporalClient>();
-        var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
+        var (client, handle) = AcceptEcho("run");
         handle
             .Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>()))
             .ReturnsAsync(new RawValue(payload));
-        client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
-            .ReturnsAsync(handle.Object);
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(5),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5));
         var failure = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
         Assert.That(failure.Message, Does.Contain("decode failed").And.Contain("RunId=run"));
         Assert.That(failure.ToString(), Does.Not.Contain("private-result"));
@@ -576,19 +492,7 @@ public class TemporalProtocolTests
     [TestCase(true)]
     public void ClientCreationFailurePreservesTheCauseWithOrWithoutStorage(bool useStorage)
     {
-        var config = Config with
-        {
-            S3 = useStorage
-                ? new TemporalS3Config
-                {
-                    StorageBucket = "activities",
-                    Region = "custom-signing-scope",
-                    ServiceURL = "http://127.0.0.1:1",
-                    AccessKey = "fixture",
-                    SecretKey = "fixture",
-                }
-                : null,
-        };
+        var config = Config with { S3 = useStorage ? Storage : null };
         var expected = new InvalidOperationException("Local client initialization failed.");
         var error = Assert.Throws<InvalidOperationException>(() =>
             new TemporalProtocol(
@@ -614,21 +518,8 @@ public class TemporalProtocolTests
     public void ALocalStartConversionFailureIsReportedAsAStartFailure()
     {
         var client = new Mock<ITemporalClient>();
-        client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
-            .ThrowsAsync(new JsonException("private-malformed-input"));
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(1),
-            _ => client.Object
-        );
+        client.Setup(StartEcho).ThrowsAsync(new JsonException("private-malformed-input"));
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(1));
         var error = Assert.Throws<InvalidOperationException>(() => protocol.Transact(new()))!;
         Assert.That(
             error.Message,
@@ -644,24 +535,9 @@ public class TemporalProtocolTests
     {
         var body = new object?[] { true, 3.5, null, new { values = new[] { "x", "y" } } };
         var raw = new RawValue(DataConverter.Default.PayloadConverter.ToPayload(body));
-        var client = new Mock<ITemporalClient>();
-        var handle = new Mock<ActivityHandle>(client.Object, "id", "run");
+        var (client, handle) = AcceptEcho("run");
         handle.Setup(h => h.GetResultAsync<IRawValue?>(It.IsAny<RpcOptions>())).ReturnsAsync(raw);
-        client
-            .Setup(c =>
-                c.StartActivityAsync(
-                    "Echo",
-                    It.IsAny<IReadOnlyCollection<object?>>(),
-                    It.IsAny<StartActivityOptions>()
-                )
-            )
-            .ReturnsAsync(handle.Object);
-        using var protocol = new TemporalProtocol(
-            Config,
-            NullLogger.Instance,
-            TimeSpan.FromSeconds(1),
-            _ => client.Object
-        );
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(1));
         var (input, output) = protocol.Transact(new() { Body = body });
         Assert.That(input.Body, Is.SameAs(body));
         Assert.That(input.MetaData!.Temporal, Is.EqualTo(output!.MetaData!.Temporal));

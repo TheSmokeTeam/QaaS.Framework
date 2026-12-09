@@ -60,23 +60,22 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         _remoteTimeout = TimeSpan.FromMilliseconds(config.ScheduleToCloseTimeoutMs!.Value);
         _timeout = timeout;
         var converter = DataConverter.Default;
-        if (config.S3 is { } s3)
-        {
-            Validator.ValidateObject(s3, new(s3), validateAllProperties: true);
-            _storage = S3ClientFactory.Create(s3, s3.Region);
-        }
         try
         {
-            if (_storage != null)
+            if (config.S3 is { } s3)
+            {
+                Validator.ValidateObject(s3, new(s3), validateAllProperties: true);
+                _storage = S3ClientFactory.Create(s3, s3.Region);
                 converter = converter with
                 {
                     ExternalStorage = new ExternalStorage(
                         new S3StorageDriver(
                             new AwsSdkS3StorageDriverClient(_storage),
-                            config.S3!.StorageBucket!
+                            s3.StorageBucket!
                         )
                     ),
                 };
+            }
             createClient ??= TemporalClient.CreateLazy;
             _client = createClient(
                 new(config.TargetHost!) { Namespace = config.Namespace!, DataConverter = converter }
