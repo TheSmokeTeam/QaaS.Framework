@@ -133,7 +133,7 @@ public class TemporalProtocolTests
                 AccessKey = "local",
                 SecretKey = "local",
                 StorageBucket = "test",
-                Region = "eu-central-1",
+                Region = "custom-signing-scope",
             },
         };
         var transactor = TransactorFactory.CreateTransactor(
@@ -582,7 +582,7 @@ public class TemporalProtocolTests
                 ? new TemporalS3Config
                 {
                     StorageBucket = "activities",
-                    Region = "eu-central-1",
+                    Region = "custom-signing-scope",
                     ServiceURL = "http://127.0.0.1:1",
                     AccessKey = "fixture",
                     SecretKey = "fixture",
