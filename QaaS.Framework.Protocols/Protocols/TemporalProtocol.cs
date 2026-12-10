@@ -1,5 +1,8 @@
 using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using Amazon.S3;
 using Microsoft.Extensions.Logging;
@@ -23,6 +26,8 @@ namespace QaaS.Framework.Protocols.Protocols;
 public sealed class TemporalProtocol : ITransactor, IDisposable
 {
     private readonly ITemporalClient _client;
+    private readonly bool _usesTls;
+    private readonly bool _usesClientIdentity;
     private readonly AmazonS3Client? _storage;
     private readonly ILogger _logger;
     private readonly string _activity;
@@ -77,18 +82,35 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                     ),
                 };
             }
+            _usesTls = config.Tls;
+            _usesClientIdentity = config.TlsCertificates?.ClientCertificatePath != null;
+            var tls = config.Tls ? LoadTls(config.TlsCertificates) : null;
             createClient ??= TemporalClient.CreateLazy;
-            _client = createClient(
-                new(config.TargetHost!) { Namespace = config.Namespace!, DataConverter = converter }
-            );
+            try
+            {
+                _client = createClient(
+                    new(config.TargetHost!)
+                    {
+                        Namespace = config.Namespace!,
+                        DataConverter = converter,
+                        Tls = tls,
+                    }
+                );
+            }
+            catch (Exception) when (config.Tls)
+            {
+                throw new InvalidOperationException("Temporal TLS client initialization failed.");
+            }
             _logger.LogDebug(
-                "Configured Temporal activity {ActivityName} in namespace {Namespace} on queue {TaskQueue} with local wait {LocalTimeout}, schedule-to-close timeout {ScheduleToCloseTimeout} and external storage enabled={ExternalStorageEnabled}",
+                "Configured Temporal activity {ActivityName} in namespace {Namespace} on queue {TaskQueue} with local wait {LocalTimeout}, schedule-to-close timeout {ScheduleToCloseTimeout}, external storage enabled={ExternalStorageEnabled}, TLS enabled={TlsEnabled}, client identity configured={ClientIdentityConfigured}",
                 _activity,
                 config.Namespace,
                 _queue,
                 _timeout,
                 _remoteTimeout,
-                _storage != null
+                _storage != null,
+                _usesTls,
+                _usesClientIdentity
             );
         }
         catch
@@ -96,6 +118,69 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             _shutdown.Dispose();
             _storage?.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Loads PEM material once and leaves hostname verification and chain validation to the SDK.</summary>
+    private static TlsOptions LoadTls(TemporalTlsCertificatesConfig? config)
+    {
+        var options = new TlsOptions();
+        if (config == null)
+            return options;
+        Validator.ValidateObject(config, new(config), validateAllProperties: true);
+        if (config.ServerRootCaPath is { } ca)
+        {
+            options.ServerRootCACert = ReadPem(ca, nameof(config.ServerRootCaPath));
+            try
+            {
+                // The SDK receives the entire bundle. Verify it contains a readable certificate.
+                using var certificate = X509Certificate2.CreateFromPem(
+                    Encoding.UTF8.GetString(options.ServerRootCACert)
+                );
+            }
+            catch (CryptographicException)
+            {
+                throw new ValidationException(
+                    "Temporal TLS ServerRootCaPath must contain a PEM certificate."
+                );
+            }
+        }
+        if (config.ClientCertificatePath is { } cert)
+        {
+            options.ClientCert = ReadPem(cert, nameof(config.ClientCertificatePath));
+            options.ClientPrivateKey = ReadPem(
+                config.ClientPrivateKeyPath!,
+                nameof(config.ClientPrivateKeyPath)
+            );
+            try
+            {
+                using var identity = X509Certificate2.CreateFromPem(
+                    Encoding.UTF8.GetString(options.ClientCert),
+                    Encoding.UTF8.GetString(options.ClientPrivateKey)
+                );
+            }
+            catch (Exception error) when (error is CryptographicException or ArgumentException)
+            {
+                // Certificate and key import errors may include native details about private material.
+                throw new ValidationException(
+                    "Temporal TLS client identity must contain a PEM certificate and its matching private key."
+                );
+            }
+        }
+        return options;
+    }
+
+    /// <summary>Reads one PEM file without including its path or operating-system error in diagnostics.</summary>
+    private static byte[] ReadPem(string path, string field)
+    {
+        try
+        {
+            return File.ReadAllBytes(path);
+        }
+        catch (Exception error)
+            when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new ValidationException($"Temporal TLS {field} could not be read.");
         }
     }
 
@@ -295,9 +380,24 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     }
 
     /// <summary>Classifies nested activity, timeout, S3 and RPC failures for diagnostics.</summary>
-    /// <remarks>Uses exception types and status codes because remote messages can contain payloads or credentials.</remarks>
-    private static string FailureCause(Exception error)
+    /// <remarks>Uses exception types, status codes and known SDK connection markers. Native messages may contain private details.</remarks>
+    private string FailureCause(Exception error)
     {
+        if (
+            _usesTls
+            && error is InvalidOperationException
+            && (
+                error.Message.StartsWith(
+                    "Connection failed: Server connection error: tonic::transport::Error(",
+                    StringComparison.Ordinal
+                )
+                || error.Message.StartsWith(
+                    "Connection failed: `get_system_info` call error after connection: ",
+                    StringComparison.Ordinal
+                )
+            )
+        )
+            return TlsConnectionFailure(error.Message);
         for (Exception? e = error; e != null; e = e.InnerException)
         {
             if (e is TimeoutFailureException remote)
@@ -313,6 +413,29 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         return error is ActivityFailedException
             ? "remote activity failure"
             : $"payload conversion or transport: {error.GetType().Name}";
+    }
+
+    /// <summary>Maps the native SDK's initial connection errors to safe categories. Other connection failures
+    /// can share the same transport status, including a refused socket and a peer rejecting client credentials.</summary>
+    private string TlsConnectionFailure(string nativeMessage)
+    {
+        const string certificateError =
+            "Connection failed: Server connection error: tonic::transport::Error(Transport, ConnectError(Custom { kind: InvalidData, error: InvalidCertificate(";
+        if (nativeMessage.StartsWith(certificateError, StringComparison.Ordinal))
+        {
+            var reason = nativeMessage.AsSpan(certificateError.Length);
+            if (reason.StartsWith("UnknownIssuer)", StringComparison.Ordinal))
+                return "TLS server certificate issuer is not trusted";
+            if (reason.StartsWith("NotValidForNameContext {", StringComparison.Ordinal))
+                return "TLS server certificate hostname mismatch";
+            if (reason.StartsWith("ExpiredContext {", StringComparison.Ordinal))
+                return "TLS server certificate expired";
+            return "TLS server certificate validation failed";
+        }
+
+        return _usesClientIdentity
+            ? "connection to TLS endpoint failed; check endpoint, server trust and hostname, and configured client certificate and key"
+            : "connection to TLS endpoint failed; check endpoint, server trust and hostname, and whether a client certificate is required";
     }
 
     /// <summary>Disposes one invocation's local cancellation source and releases its storage reference after SDK I/O finishes.</summary>

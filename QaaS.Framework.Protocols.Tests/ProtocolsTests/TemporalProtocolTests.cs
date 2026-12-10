@@ -25,7 +25,7 @@ using Temporalio.Exceptions;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 
-public class TemporalProtocolTests
+public partial class TemporalProtocolTests
 {
     private const string SigningRegion = "custom-signing-scope";
 

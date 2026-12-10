@@ -6,7 +6,7 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
 
 /// <summary>Starts one named standalone activity per transaction input and waits for its result.</summary>
 /// <remarks>The customer worker must register the activity and poll the configured queue in the same namespace.</remarks>
-public record TemporalTransactorConfig : ITransactorConfig
+public record TemporalTransactorConfig : ITransactorConfig, IValidatableObject
 {
     /// <summary>Gets or sets the Temporal service address in host:port form.</summary>
     [Required, Description("Temporal service address, including port.")]
@@ -33,10 +33,33 @@ public record TemporalTransactorConfig : ITransactorConfig
     ]
     public int? ScheduleToCloseTimeoutMs { get; set; }
 
+    /// <summary>Gets or sets whether to use TLS with hostname verification and system trust by default.</summary>
+    [
+        DefaultValue(false),
+        Description("Enable TLS for the Temporal connection. Defaults to plaintext.")
+    ]
+    public bool Tls { get; set; }
+
+    /// <summary>Gets or sets PEM files for a private trust bundle or a mutual TLS client identity.</summary>
+    [Description("Optional PEM files for custom trust and mutual TLS. Requires Tls to be enabled.")]
+    public TemporalTlsCertificatesConfig? TlsCertificates { get; set; }
+
     /// <summary>Gets or sets the external storage configuration used for large arguments and results.</summary>
     /// <remarks>The worker needs a compatible Temporal data converter and read/write access to the same bucket.</remarks>
     [Description("Optional external payload storage shared with the worker.")]
     public TemporalS3Config? S3 { get; set; }
+
+    /// <summary>Prevents certificate settings from being ignored on a plaintext connection.</summary>
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        !Tls && TlsCertificates != null
+            ?
+            [
+                new(
+                    "Temporal TlsCertificates requires Tls to be enabled.",
+                    [nameof(TlsCertificates), nameof(Tls)]
+                ),
+            ]
+            : [];
 }
 
 /// <summary>Configures the S3 client used by Temporal to offload and retrieve large payloads.</summary>
