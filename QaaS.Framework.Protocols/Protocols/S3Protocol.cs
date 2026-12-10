@@ -1,16 +1,14 @@
-using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.S3;
 using QaaS.Framework.Protocols.Extentions;
 using QaaS.Framework.Protocols.Utils;
+using QaaS.Framework.Protocols.Utils.S3Utils;
 using QaaS.Framework.SDK.Extensions;
 using QaaS.Framework.SDK.Session;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.SDK.Session.MetaDataObjects;
 using QaaS.Framework.Serialization;
-using IS3Client = QaaS.Framework.Protocols.Utils.S3Utils.IS3Client;
-using S3Client = QaaS.Framework.Protocols.Utils.S3Utils.S3Client;
 
 namespace QaaS.Framework.Protocols.Protocols;
 
@@ -409,15 +407,7 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
                 _senderConfig.StorageBucket,
                 _senderConfig.ServiceURL
             );
-            var s3Client = new AmazonS3Client(
-                _senderConfig.AccessKey,
-                _senderConfig.SecretKey,
-                new AmazonS3Config
-                {
-                    ServiceURL = _senderConfig.ServiceURL,
-                    ForcePathStyle = _senderConfig.ForcePathStyle,
-                }
-            );
+            var s3Client = S3ClientFactory.Create(_senderConfig);
             _s3Client = new S3Client(s3Client, _logger, _senderConfig.Retries);
         }
 
@@ -429,15 +419,7 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
                 _readerConfig.ServiceURL
             );
             _s3Client = new S3Client(
-                new AmazonS3Client(
-                    _readerConfig.AccessKey,
-                    _readerConfig.SecretKey,
-                    new AmazonS3Config
-                    {
-                        ServiceURL = _readerConfig.ServiceURL,
-                        ForcePathStyle = _readerConfig.ForcePathStyle,
-                    }
-                ),
+                S3ClientFactory.Create(_readerConfig),
                 _logger,
                 _readerConfig.MaximumRetryCount
             );

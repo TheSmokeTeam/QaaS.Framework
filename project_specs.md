@@ -45,7 +45,7 @@ Out of scope:
 | Project | Role | Key types |
 |---|---|---|
 | `QaaS.Framework.SDK` | Hook contracts, context, data primitives. | `IHook`, `IGenerator`, `IAssertion`, `IProbe`, `ITransactionProcessor`, `Context`, `Data<T>`, `SessionData`, `DataSource`, `DataSourceBuilder`, `BaseHook<TConfig>` |
-| `QaaS.Framework.Protocols` | Protocol abstractions + 15+ implementations. | `IReader`, `ISender`, `ITransactor`, `IFetcher`, `IChunkReader`, `IChunkSender`, factories, concrete `RabbitMq`, `Kafka`, `Http`, `Grpc`, `Sql`, `Redis`, `MongoDb`, `Elastic`, `Prometheus`, `S3`, `Sftp`, `Socket`, `IbmMq`, `Mocker` (the runner-side controller proxy) |
+| `QaaS.Framework.Protocols` | Protocol abstractions + 15+ implementations. | `IReader`, `ISender`, `ITransactor`, `IFetcher`, `IChunkReader`, `IChunkSender`, factories, concrete `RabbitMq`, `Kafka`, `Http`, `Grpc`, `Temporal`, `Sql`, `Redis`, `MongoDb`, `Elastic`, `Prometheus`, `S3`, `Sftp`, `Socket`, `IbmMq`, `Mocker` (the runner-side controller proxy) |
 | `QaaS.Framework.Policies` | Chain-of-responsibility execution control. | `Policy`, `CountPolicy`, `TimeoutPolicy`, `LoadBalancePolicy`, `AdvancedLoadBalancePolicy` |
 | `QaaS.Framework.Configurations` | YAML pipeline + validation. | `ConfigurationPlaceHolderParser`, `ConfigurationReferencesParser`, `ValidationUtils`, ~20 custom validation attributes |
 | `QaaS.Framework.Serialization` | Multi-format serialisation. | `SerializationType`, `SerializerFactory`, `DeserializerFactory`, per-format implementations |

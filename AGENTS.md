@@ -11,7 +11,7 @@ Runner, Mocker, all Common.* hook libraries, and every consumer project. Target:
 | Project | Purpose |
 |---|---|
 | QaaS.Framework.SDK | Core hook abstractions (IHook, IGenerator, IAssertion, IProbe, ITransactionProcessor) + session/data objects |
-| QaaS.Framework.Protocols | Messaging, HTTP/gRPC, database, storage abstractions |
+| QaaS.Framework.Protocols | Messaging, HTTP/gRPC and Temporal transactions, database, storage abstractions |
 | QaaS.Framework.Policies | Chain-of-responsibility policy engine |
 | QaaS.Framework.Configurations | Custom YAML loader with `${...}` placeholder interpolation |
 | QaaS.Framework.Serialization | Null-safe serializer registry |
