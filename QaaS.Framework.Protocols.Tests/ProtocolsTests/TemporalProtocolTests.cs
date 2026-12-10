@@ -413,6 +413,47 @@ public partial class TemporalProtocolTests
         handle.Verify(h => h.CancelAsync(It.IsAny<ActivityCancelOptions>()), Times.Never);
     }
 
+    [TestCase(typeof(OperationCanceledException), typeof(TimeoutException))]
+    [TestCase(typeof(RpcException), typeof(TimeoutException))]
+    [TestCase(typeof(JsonException), typeof(InvalidOperationException))]
+    public void ResultFailureAfterShutdownRetainsItsClassification(
+        Type sdkException,
+        Type reportedException
+    )
+    {
+        var (client, handle) = AcceptEcho("accepted-run");
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(30));
+        handle
+            .Setup(ReadResult)
+            .Returns<RpcOptions>(rpc =>
+            {
+                // Finish the SDK call after cancellation, before the adapter can register its own wait.
+                protocol.Dispose();
+                var token = rpc.CancellationToken!.Value;
+                Assert.That(token.IsCancellationRequested, Is.True);
+                Exception failure =
+                    sdkException == typeof(RpcException)
+                        ? new RpcException(
+                            RpcException.StatusCode.Cancelled,
+                            "private-details",
+                            null
+                        )
+                    : sdkException == typeof(OperationCanceledException)
+                        ? new OperationCanceledException(token)
+                    : new JsonException("private-details");
+                return Task.FromException<IRawValue?>(failure);
+            });
+
+        var error = Assert.Throws(reportedException, () => protocol.Transact(new()))!;
+        var expected =
+            reportedException == typeof(TimeoutException)
+                ? "local shutdown interrupted result"
+                : "result failed (payload conversion or transport: JsonException)";
+        Assert.That(error.Message, Does.Contain(expected).And.Contain("RunId=accepted-run"));
+        Assert.That(error.ToString(), Does.Not.Contain("private-details"));
+        handle.Verify(h => h.CancelAsync(It.IsAny<ActivityCancelOptions>()), Times.Never);
+    }
+
     [TestCase(null)]
     [TestCase(SigningRegion)]
     public void AwsClientUsesCallerEndpointAndOnlyTheExplicitSigningRegion(string? region)
