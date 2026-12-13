@@ -8,9 +8,6 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// Packet capture configuration for a remote bench.
 /// </summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-[AtLeastOnePropertyNotNull(
-    nameof(CapturePacketCount),
-    nameof(CaptureDurationSeconds))]
 public record PacketReaderConfig : PacketBenchConfig, IReaderConfig
 {
     /// <summary>Network interface on the remote bench used by dumpcap.</summary>
@@ -22,10 +19,12 @@ public record PacketReaderConfig : PacketBenchConfig, IReaderConfig
     public string? BpfFilter { get; init; }
 
     /// <summary>Stops capture after this many packets.</summary>
-    [Range(1, int.MaxValue), Description("Stop after this many captured packets")]
+    [RequiredIfAny(nameof(CaptureDurationSeconds), [null]),
+     Range(1, int.MaxValue), Description("Stop after this many captured packets")]
     public int? CapturePacketCount { get; init; }
 
     /// <summary>Stops capture after this many seconds.</summary>
-    [Range(1, int.MaxValue), Description("Stop after this many seconds")]
+    [RequiredIfAny(nameof(CapturePacketCount), [null]),
+     Range(1, int.MaxValue), Description("Stop after this many seconds")]
     public int? CaptureDurationSeconds { get; init; }
 }
