@@ -34,7 +34,8 @@ public abstract record PacketBenchConfig : IValidatableObject
     public string? PrivateKeyPassphrase { get; init; }
 
     /// <summary>Operating system and shell used by the remote bench.</summary>
-    [DefaultValue(PacketOperatingSystem.Linux), Description("Operating system and shell used by the remote bench")]
+    [EnumDataType(typeof(PacketOperatingSystem)), DefaultValue(PacketOperatingSystem.Linux),
+     Description("Operating system and shell used by the remote bench")]
     public PacketOperatingSystem OperatingSystem { get; init; } = PacketOperatingSystem.Linux;
 
     /// <summary>Remote directory used for temporary capture and replay files.</summary>

@@ -127,6 +127,29 @@ public class PacketProtocolSelectionTests
     }
 
     [Test]
+    public void ReaderConfiguration_RejectsUndefinedOperatingSystem()
+    {
+        var configuration = new PacketReaderConfig
+        {
+            Host = "bench",
+            Username = "qaas",
+            Password = "secret",
+            CaptureInterface = "eth0",
+            CapturePacketCount = 1,
+            OperatingSystem = (PacketOperatingSystem)999
+        };
+        var errors = new List<ValidationResult>();
+
+        var valid = Validator.TryValidateObject(
+            configuration,
+            new ValidationContext(configuration),
+            errors,
+            validateAllProperties: true);
+
+        Assert.That(valid, Is.False);
+    }
+
+    [Test]
     public void WindowsStopCommand_DoesNotAssignPowerShellPidVariable()
     {
         var configuration = new PacketReaderConfig
