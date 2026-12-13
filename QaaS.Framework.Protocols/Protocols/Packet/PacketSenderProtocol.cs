@@ -39,7 +39,7 @@ public sealed class PacketSenderProtocol : IChunkSender, IDisposable
         {
             _ssh.Connect();
             _sftp.Connect();
-            var ensureDirectory = PacketProtocolSupport.BuildEnsureDirectoryCommand(_configuration);
+            var ensureDirectory = PacketRemoteCommands.BuildEnsureDirectoryCommand(_configuration);
             var directoryResult = PacketProtocolSupport.RunCommand(_ssh, _configuration, ensureDirectory);
             if (directoryResult.ExitStatus is not 0)
                 throw new IOException($"Failed to prepare the remote packet directory: {directoryResult.Error}");
@@ -70,7 +70,7 @@ public sealed class PacketSenderProtocol : IChunkSender, IDisposable
             var command = PacketProtocolSupport.RunCommand(
                 _ssh!,
                 _configuration,
-                PacketProtocolSupport.BuildReplayCommand(_configuration, remotePath));
+                PacketRemoteCommands.BuildReplayCommand(_configuration, remotePath));
             if (command.ExitStatus is not 0)
                 throw new IOException($"tcpreplay failed with exit code {command.ExitStatus}: {command.Error}");
 

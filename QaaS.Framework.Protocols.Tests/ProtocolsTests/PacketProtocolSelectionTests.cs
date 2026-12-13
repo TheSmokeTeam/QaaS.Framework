@@ -105,14 +105,14 @@ public class PacketProtocolSelectionTests
         };
         var windows = linux with { OperatingSystem = PacketOperatingSystem.Windows };
 
-        var linuxCommand = PacketProtocolSupport.BuildCaptureStartCommand(linux, "/tmp/capture.pcap", "/tmp/capture.pid", "/tmp/capture.out", "/tmp/capture.err");
-        var windowsCommand = PacketProtocolSupport.BuildCaptureStartCommand(windows, "C:\\capture.pcap", "C:\\capture.pid", "C:\\capture.out", "C:\\capture.err");
+        var linuxCommand = PacketRemoteCommands.BuildCaptureStartCommand(linux, "/tmp/capture.pcap", "/tmp/capture.pid", "/tmp/capture.out", "/tmp/capture.err");
+        var windowsCommand = PacketRemoteCommands.BuildCaptureStartCommand(windows, "C:\\capture.pcap", "C:\\capture.pid", "C:\\capture.out", "C:\\capture.err");
 
         Assert.That(linuxCommand, Does.Contain("Capturing on"));
         Assert.That(linuxCommand, Does.Contain("-f 'tcp port 80'"));
         Assert.That(windowsCommand, Does.Contain("Start-Process"));
         Assert.That(windowsCommand, Does.Contain("Capturing on"));
-        Assert.That(PacketProtocolSupport.BuildEnsureDirectoryCommand(windows), Does.Contain("New-Item"));
+        Assert.That(PacketRemoteCommands.BuildEnsureDirectoryCommand(windows), Does.Contain("New-Item"));
 
         var sender = new PacketSenderConfig
         {
@@ -122,15 +122,15 @@ public class PacketProtocolSelectionTests
             TransmitInterface = "eth 0",
             ReplayRatePacketsPerSecond = 100
         };
-        var replayCommand = PacketProtocolSupport.BuildReplayCommand(sender, "/tmp/capture file.pcap");
+        var replayCommand = PacketRemoteCommands.BuildReplayCommand(sender, "/tmp/capture file.pcap");
 
         Assert.That(replayCommand, Does.Contain("--intf1='eth 0'"));
         Assert.That(replayCommand, Does.Contain("--pps=100"));
         Assert.That(
-            PacketProtocolSupport.BuildCaptureWaitCommand(linux, "/tmp/capture.pid", "/tmp/capture.err", TimeSpan.FromSeconds(2)),
+            PacketRemoteCommands.BuildCaptureWaitCommand(linux, "/tmp/capture.pid", "/tmp/capture.err", TimeSpan.FromSeconds(2)),
             Does.Contain("kill -0"));
         Assert.That(
-            PacketProtocolSupport.BuildCaptureWaitCommand(windows, "C:\\capture.pid", "C:\\capture.err", TimeSpan.FromSeconds(2)),
+            PacketRemoteCommands.BuildCaptureWaitCommand(windows, "C:\\capture.pid", "C:\\capture.err", TimeSpan.FromSeconds(2)),
             Does.Contain("Get-Process"));
     }
 
@@ -238,7 +238,7 @@ public class PacketProtocolSelectionTests
             CapturePacketCount = 1
         };
 
-        var command = PacketProtocolSupport.BuildCaptureStopCommand(configuration, "C:\\capture.pid");
+        var command = PacketRemoteCommands.BuildCaptureStopCommand(configuration, "C:\\capture.pid");
 
         Assert.That(command, Does.Contain("$capturePid"));
         Assert.That(command, Does.Not.Contain("$pid="));

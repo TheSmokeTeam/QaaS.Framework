@@ -52,7 +52,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
             var ready = PacketProtocolSupport.RunCommand(
                 _ssh,
                 _configuration,
-                PacketProtocolSupport.BuildCaptureStartCommand(
+                PacketRemoteCommands.BuildCaptureStartCommand(
                     _configuration,
                     _capturePath,
                     _pidPath,
@@ -77,7 +77,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
         var wait = PacketProtocolSupport.RunCommand(
             _ssh!,
             _configuration,
-            PacketProtocolSupport.BuildCaptureWaitCommand(
+            PacketRemoteCommands.BuildCaptureWaitCommand(
                 _configuration,
                 _pidPath!,
                 _errorPath!,
@@ -128,7 +128,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
                 PacketProtocolSupport.RunCommand(
                     _ssh,
                     _configuration,
-                    PacketProtocolSupport.BuildCaptureStopCommand(_configuration, _pidPath));
+                    PacketRemoteCommands.BuildCaptureStopCommand(_configuration, _pidPath));
         }
         finally
         {
@@ -149,7 +149,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
             PacketProtocolSupport.RunCommand(
                 _ssh,
                 _configuration,
-                PacketProtocolSupport.BuildDeleteCommand(_configuration, paths));
+                PacketRemoteCommands.BuildDeleteCommand(_configuration, paths));
     }
 
     private string CombineRemotePath(string fileName) =>
