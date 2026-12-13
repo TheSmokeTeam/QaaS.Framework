@@ -1,0 +1,127 @@
+using Microsoft.Extensions.Logging;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.SDK.Session.DataObjects;
+using QaaS.Framework.Serialization;
+using Renci.SshNet;
+
+namespace QaaS.Framework.Protocols.Protocols.Packet;
+
+/// <summary>
+/// Replays packet chunks on a remote network bench over SSH.
+/// </summary>
+/// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+public sealed class PacketSenderProtocol : IChunkSender, IDisposable
+{
+    private readonly PacketSenderConfig _configuration;
+    private readonly ILogger _logger;
+    private SshClient? _ssh;
+    private SftpClient? _sftp;
+
+    /// <summary>Creates a packet sender for the supplied remote bench configuration.</summary>
+    public PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger)
+    {
+        _configuration = configuration;
+        _logger = logger;
+    }
+
+    /// <summary>Returns null because packet chunks are already raw bytes.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public SerializationType? GetSerializationType() => null;
+
+    /// <summary>Connects to the remote packet bench and prepares its temporary directory.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public void Connect()
+    {
+        var connection = PacketProtocolSupport.CreateConnection(_configuration);
+        _ssh = new SshClient(connection);
+        _sftp = new SftpClient(PacketProtocolSupport.CreateConnection(_configuration));
+        try
+        {
+            _ssh.Connect();
+            _sftp.Connect();
+            var ensureDirectory = PacketProtocolSupport.BuildEnsureDirectoryCommand(_configuration);
+            var directoryResult = PacketProtocolSupport.RunCommand(_ssh, _configuration, ensureDirectory);
+            if (directoryResult.ExitStatus is not 0)
+                throw new IOException($"Failed to prepare the remote packet directory: {directoryResult.Error}");
+        }
+        catch
+        {
+            Disconnect();
+            throw;
+        }
+    }
+
+    /// <summary>Uploads and replays one packet chunk, preserving packet metadata in the result.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend)
+    {
+        ArgumentNullException.ThrowIfNull(chunkDataToSend);
+        EnsureConnected();
+        var data = chunkDataToSend.ToList();
+        if (data.Count == 0)
+            return [];
+
+        var fileName = $"qaas-replay-{Guid.NewGuid():N}.pcap";
+        var remotePath = CombineRemotePath(fileName);
+        try
+        {
+            using var stream = new MemoryStream(PacketPcapCodec.Write(data));
+            _sftp!.UploadFile(stream, remotePath, canOverride: true);
+            var command = PacketProtocolSupport.RunCommand(
+                _ssh!,
+                _configuration,
+                PacketProtocolSupport.BuildReplayCommand(_configuration, remotePath));
+            if (command.ExitStatus is not 0)
+                throw new IOException($"tcpreplay failed with exit code {command.ExitStatus}: {command.Error}");
+
+            _logger.LogDebug("Replayed {PacketCount} packets on {TransmitInterface}.", data.Count, _configuration.TransmitInterface);
+            return data.Select(item => new DetailedData<object>
+            {
+                Body = item.Body,
+                MetaData = item.MetaData,
+                Timestamp = item.MetaData?.Packet?.TimestampUtc
+            }).ToArray();
+        }
+        finally
+        {
+            TryDelete(remotePath);
+        }
+    }
+
+    /// <summary>Disconnects from the remote packet bench and disposes its clients.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public void Disconnect()
+    {
+        _sftp?.Disconnect();
+        _ssh?.Disconnect();
+        _sftp?.Dispose();
+        _ssh?.Dispose();
+        _sftp = null;
+        _ssh = null;
+    }
+
+    /// <summary>Disconnects and disposes the packet sender.</summary>
+    public void Dispose() => Disconnect();
+
+    private string CombineRemotePath(string fileName) =>
+        $"{_configuration.RemoteTempDirectory.TrimEnd('/', '\\')}/{fileName}";
+
+    private void TryDelete(string path)
+    {
+        try
+        {
+            if (_sftp?.IsConnected == true && _sftp.Exists(path))
+                _sftp.DeleteFile(path);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to delete remote packet replay file {RemotePath}.", path);
+        }
+    }
+
+    private void EnsureConnected()
+    {
+        if (_ssh?.IsConnected != true || _sftp?.IsConnected != true)
+            throw new InvalidOperationException("Packet sender is not connected to the remote bench.");
+    }
+}

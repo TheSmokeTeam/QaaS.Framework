@@ -20,6 +20,12 @@ public record MetaData
     public Storage? Storage { get; init; }
 
     /// <summary>
+    /// Packet capture and replay metadata for raw network data.
+    /// </summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet metadata" />
+    public Packet? Packet { get; init; }
+
+    /// <summary>
     /// The Serializer that will serialize the generated data, null means no serialization.
     /// </summary>
     private readonly ISerializer? _serializer;

@@ -8,6 +8,8 @@ using QaaS.Framework.Protocols.ConfigurationObjects.S3;
 using QaaS.Framework.Protocols.ConfigurationObjects.Sftp;
 using QaaS.Framework.Protocols.ConfigurationObjects.Socket;
 using QaaS.Framework.Protocols.ConfigurationObjects.Sql;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Protocols.Packet;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.SDK.Session;
 
@@ -58,6 +60,7 @@ public static class SenderFactory
 
             // Senders which support both
             PostgreSqlSenderConfig config => new PostgreSqlProtocol(config, logger, timeZoneId: timeZoneId),
+            PacketSenderConfig config => new PacketSenderProtocol(config, logger),
 
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };

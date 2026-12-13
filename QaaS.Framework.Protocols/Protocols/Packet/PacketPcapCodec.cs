@@ -1,0 +1,108 @@
+using System.Buffers.Binary;
+using QaaS.Framework.SDK.Session.DataObjects;
+using QaaS.Framework.SDK.Session.MetaDataObjects;
+using PacketMetadata = QaaS.Framework.SDK.Session.MetaDataObjects.Packet;
+
+namespace QaaS.Framework.Protocols.Protocols.Packet;
+
+internal static class PacketPcapCodec
+{
+    private const uint LittleEndianMicrosecondMagic = 0xa1b2c3d4;
+    private const uint BigEndianMicrosecondMagic = 0xd4c3b2a1;
+    private const uint LittleEndianNanosecondMagic = 0xa1b23c4d;
+    private const uint BigEndianNanosecondMagic = 0x4d3cb2a1;
+
+    public static byte[] Write(IReadOnlyList<Data<object>> data)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write(LittleEndianMicrosecondMagic);
+        writer.Write((ushort)2);
+        writer.Write((ushort)4);
+        writer.Write(0);
+        writer.Write(0u);
+        writer.Write(65535u);
+        writer.Write(1u);
+
+        foreach (var item in data)
+        {
+            if (item.Body is not byte[] body)
+                throw new ArgumentException("Packet publisher data must contain byte[] bodies.");
+
+            var timestamp = item.MetaData?.Packet?.TimestampUtc ?? DateTime.UtcNow;
+            var utc = timestamp.Kind == DateTimeKind.Utc ? timestamp : timestamp.ToUniversalTime();
+            var unixSeconds = new DateTimeOffset(utc).ToUnixTimeSeconds();
+            var microseconds = (utc.Ticks % TimeSpan.TicksPerSecond) / 10;
+            var originalLength = item.MetaData?.Packet?.OriginalLength ?? body.Length;
+
+            writer.Write((uint)Math.Max(0, unixSeconds));
+            writer.Write((uint)microseconds);
+            writer.Write((uint)body.Length);
+            writer.Write((uint)Math.Max(body.Length, originalLength));
+            writer.Write(body);
+        }
+
+        return stream.ToArray();
+    }
+
+    public static IEnumerable<DetailedData<object>> Read(Stream stream)
+    {
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        var magic = reader.ReadUInt32();
+        var littleEndian = magic is LittleEndianMicrosecondMagic or LittleEndianNanosecondMagic;
+        var nano = magic is LittleEndianNanosecondMagic or BigEndianNanosecondMagic;
+        if (!littleEndian && magic is not (BigEndianMicrosecondMagic or BigEndianNanosecondMagic))
+            throw new InvalidDataException("The remote capture is not a classic pcap file.");
+
+        ReadUInt16(reader, littleEndian);
+        ReadUInt16(reader, littleEndian);
+        ReadUInt32(reader, littleEndian);
+        ReadUInt32(reader, littleEndian);
+        ReadUInt32(reader, littleEndian);
+        var linkType = ReadUInt32(reader, littleEndian);
+        var sequence = 0L;
+
+        while (stream.Position + 16 <= stream.Length)
+        {
+            var seconds = ReadUInt32(reader, littleEndian);
+            var fraction = ReadUInt32(reader, littleEndian);
+            var capturedLength = ReadUInt32(reader, littleEndian);
+            var originalLength = ReadUInt32(reader, littleEndian);
+            if (capturedLength > int.MaxValue || stream.Position + capturedLength > stream.Length)
+                throw new InvalidDataException("The remote capture contains an invalid packet length.");
+
+            var body = reader.ReadBytes((int)capturedLength);
+            var timestamp = DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime.AddTicks(
+                nano ? fraction / 100 : fraction * 10);
+
+            yield return new DetailedData<object>
+            {
+                Body = body,
+                Timestamp = timestamp,
+                MetaData = new MetaData
+                {
+                    Packet = new PacketMetadata
+                    {
+                        SequenceIndex = sequence++,
+                        TimestampUtc = timestamp,
+                        CapturedLength = checked((int)capturedLength),
+                        OriginalLength = checked((int)originalLength),
+                        LinkType = linkType == 1 ? "Ethernet" : linkType.ToString()
+                    }
+                }
+            };
+        }
+    }
+
+    private static ushort ReadUInt16(BinaryReader reader, bool littleEndian)
+    {
+        var bytes = reader.ReadBytes(sizeof(ushort));
+        return littleEndian ? BinaryPrimitives.ReadUInt16LittleEndian(bytes) : BinaryPrimitives.ReadUInt16BigEndian(bytes);
+    }
+
+    private static uint ReadUInt32(BinaryReader reader, bool littleEndian)
+    {
+        var bytes = reader.ReadBytes(sizeof(uint));
+        return littleEndian ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : BinaryPrimitives.ReadUInt32BigEndian(bytes);
+    }
+}
