@@ -417,6 +417,12 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
     /// </summary>
     private void WaitUntilReadTimeoutIsReached(TimeSpan timeout)
     {
+        if (InsertionTimeField == null)
+        {
+            Thread.Sleep(timeout);
+            return;
+        }
+
         long? milliSecondsSinceLastTableChange = 0;
         do
         {
