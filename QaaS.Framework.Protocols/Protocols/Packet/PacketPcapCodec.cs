@@ -49,29 +49,43 @@ internal static class PacketPcapCodec
     {
         using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
         var magic = reader.ReadUInt32();
-        var littleEndian = magic is LittleEndianMicrosecondMagic or LittleEndianNanosecondMagic;
-        var nano = magic is LittleEndianNanosecondMagic or BigEndianNanosecondMagic;
-        if (!littleEndian && magic is not (BigEndianMicrosecondMagic or BigEndianNanosecondMagic))
-            throw new InvalidDataException("The remote capture is not a classic pcap file.");
+        var (littleEndian, nano) = magic switch
+        {
+            LittleEndianMicrosecondMagic => (true, false),
+            BigEndianMicrosecondMagic => (false, false),
+            LittleEndianNanosecondMagic => (true, true),
+            BigEndianNanosecondMagic => (false, true),
+            _ => throw new InvalidDataException("The remote capture is not a classic pcap file.")
+        };
 
-        ReadUInt16(reader, littleEndian);
-        ReadUInt16(reader, littleEndian);
-        ReadUInt32(reader, littleEndian);
-        ReadUInt32(reader, littleEndian);
-        ReadUInt32(reader, littleEndian);
+        var majorVersion = ReadUInt16(reader, littleEndian);
+        var minorVersion = ReadUInt16(reader, littleEndian);
+        if (majorVersion != 2 || minorVersion != 4)
+            throw new InvalidDataException($"Unsupported pcap version {majorVersion}.{minorVersion}.");
+
+        ReadUInt32(reader, littleEndian); // timezone offset
+        ReadUInt32(reader, littleEndian); // timestamp accuracy
+        ReadUInt32(reader, littleEndian); // snapshot length
         var linkType = ReadUInt32(reader, littleEndian);
         var sequence = 0L;
+        var maxFraction = nano ? 1_000_000_000u : 1_000_000u;
 
-        while (stream.Position + 16 <= stream.Length)
+        while (stream.Position < stream.Length)
         {
+            if (stream.Length - stream.Position < 16)
+                throw new InvalidDataException("The remote capture contains a truncated packet header.");
+
             var seconds = ReadUInt32(reader, littleEndian);
             var fraction = ReadUInt32(reader, littleEndian);
             var capturedLength = ReadUInt32(reader, littleEndian);
             var originalLength = ReadUInt32(reader, littleEndian);
-            if (capturedLength > int.MaxValue || stream.Position + capturedLength > stream.Length)
+            if (fraction >= maxFraction)
+                throw new InvalidDataException("The remote capture contains an invalid packet timestamp.");
+            if (capturedLength > int.MaxValue || originalLength > int.MaxValue ||
+                capturedLength > stream.Length - stream.Position)
                 throw new InvalidDataException("The remote capture contains an invalid packet length.");
 
-            var body = reader.ReadBytes((int)capturedLength);
+            var body = ReadBytes(reader, (int)capturedLength);
             var timestamp = DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime.AddTicks(
                 nano ? fraction / 100 : fraction * 10);
 
@@ -85,8 +99,8 @@ internal static class PacketPcapCodec
                     {
                         SequenceIndex = sequence++,
                         TimestampUtc = timestamp,
-                        CapturedLength = checked((int)capturedLength),
-                        OriginalLength = checked((int)originalLength),
+                        CapturedLength = (int)capturedLength,
+                        OriginalLength = (int)originalLength,
                         LinkType = linkType == 1 ? "Ethernet" : linkType.ToString()
                     }
                 }
@@ -94,15 +108,23 @@ internal static class PacketPcapCodec
         }
     }
 
+    private static byte[] ReadBytes(BinaryReader reader, int count)
+    {
+        var bytes = reader.ReadBytes(count);
+        if (bytes.Length != count)
+            throw new InvalidDataException("The remote capture ended unexpectedly.");
+        return bytes;
+    }
+
     private static ushort ReadUInt16(BinaryReader reader, bool littleEndian)
     {
-        var bytes = reader.ReadBytes(sizeof(ushort));
+        var bytes = ReadBytes(reader, sizeof(ushort));
         return littleEndian ? BinaryPrimitives.ReadUInt16LittleEndian(bytes) : BinaryPrimitives.ReadUInt16BigEndian(bytes);
     }
 
     private static uint ReadUInt32(BinaryReader reader, bool littleEndian)
     {
-        var bytes = reader.ReadBytes(sizeof(uint));
+        var bytes = ReadBytes(reader, sizeof(uint));
         return littleEndian ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : BinaryPrimitives.ReadUInt32BigEndian(bytes);
     }
 }

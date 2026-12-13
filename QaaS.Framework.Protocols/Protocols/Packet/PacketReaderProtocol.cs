@@ -18,6 +18,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
     private SftpClient? _sftp;
     private string? _capturePath;
     private string? _pidPath;
+    private string? _outputPath;
     private string? _errorPath;
     private bool _captureStarted;
 
@@ -39,8 +40,8 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
         var id = Guid.NewGuid().ToString("N");
         _capturePath = CombineRemotePath($"qaas-capture-{id}.pcap");
         _pidPath = CombineRemotePath($"qaas-capture-{id}.pid");
+        _outputPath = CombineRemotePath($"qaas-capture-{id}.out");
         _errorPath = CombineRemotePath($"qaas-capture-{id}.err");
-        var outputPath = CombineRemotePath($"qaas-capture-{id}.out");
 
         _ssh = new SshClient(PacketProtocolSupport.CreateConnection(_configuration));
         _sftp = new SftpClient(PacketProtocolSupport.CreateConnection(_configuration));
@@ -55,7 +56,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
                     _configuration,
                     _capturePath,
                     _pidPath,
-                    outputPath,
+                    _outputPath,
                     _errorPath));
             if (ready.ExitStatus is not 0)
                 throw new IOException($"dumpcap failed to start with exit code {ready.ExitStatus}: {ready.Error}");
@@ -140,7 +141,7 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
         if (_ssh?.IsConnected != true)
             return;
 
-        var paths = new[] { _capturePath, _pidPath, _errorPath }
+        var paths = new[] { _capturePath, _pidPath, _outputPath, _errorPath }
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Cast<string>()
             .ToArray();

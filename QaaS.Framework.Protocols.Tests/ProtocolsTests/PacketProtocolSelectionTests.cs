@@ -81,6 +81,17 @@ public class PacketProtocolSelectionTests
     }
 
     [Test]
+    public void PcapCodec_RejectsTruncatedPacketHeader()
+    {
+        var pcapHeader = PacketPcapCodec.Write([]);
+        using var stream = new MemoryStream([.. pcapHeader, 0]);
+
+        Assert.That(
+            () => PacketPcapCodec.Read(stream).ToArray(),
+            Throws.TypeOf<InvalidDataException>());
+    }
+
+    [Test]
     public void CommandBuilder_UsesOsSpecificQuotingAndReadiness()
     {
         var linux = new PacketReaderConfig
@@ -102,6 +113,25 @@ public class PacketProtocolSelectionTests
         Assert.That(windowsCommand, Does.Contain("Start-Process"));
         Assert.That(windowsCommand, Does.Contain("Capturing on"));
         Assert.That(PacketProtocolSupport.BuildEnsureDirectoryCommand(windows), Does.Contain("New-Item"));
+
+        var sender = new PacketSenderConfig
+        {
+            Host = "bench",
+            Username = "qaas",
+            Password = "secret",
+            TransmitInterface = "eth 0",
+            ReplayRatePacketsPerSecond = 100
+        };
+        var replayCommand = PacketProtocolSupport.BuildReplayCommand(sender, "/tmp/capture file.pcap");
+
+        Assert.That(replayCommand, Does.Contain("--intf1='eth 0'"));
+        Assert.That(replayCommand, Does.Contain("--pps=100"));
+        Assert.That(
+            PacketProtocolSupport.BuildCaptureWaitCommand(linux, "/tmp/capture.pid", "/tmp/capture.err", TimeSpan.FromSeconds(2)),
+            Does.Contain("kill -0"));
+        Assert.That(
+            PacketProtocolSupport.BuildCaptureWaitCommand(windows, "C:\\capture.pid", "C:\\capture.err", TimeSpan.FromSeconds(2)),
+            Does.Contain("Get-Process"));
     }
 
     [Test]
