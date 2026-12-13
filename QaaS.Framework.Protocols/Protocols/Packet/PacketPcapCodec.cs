@@ -5,6 +5,7 @@ using PacketMetadata = QaaS.Framework.SDK.Session.MetaDataObjects.Packet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
+/// <summary>Reads and writes classic pcap streams used by the packet protocols.</summary>
 internal static class PacketPcapCodec
 {
     private const uint LittleEndianMicrosecondMagic = 0xa1b2c3d4;
@@ -12,6 +13,7 @@ internal static class PacketPcapCodec
     private const uint LittleEndianNanosecondMagic = 0xa1b23c4d;
     private const uint BigEndianNanosecondMagic = 0x4d3cb2a1;
 
+    /// <summary>Serializes packet data and metadata into a little-endian microsecond pcap stream.</summary>
     public static byte[] Write(IReadOnlyList<Data<object>> data)
     {
         using var stream = new MemoryStream();
@@ -45,6 +47,7 @@ internal static class PacketPcapCodec
         return stream.ToArray();
     }
 
+    /// <summary>Reads packet data and metadata from a classic pcap stream.</summary>
     public static IEnumerable<DetailedData<object>> Read(Stream stream)
     {
         using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);

@@ -3,18 +3,22 @@ using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
+/// <summary>Builds shell commands used to manage packet capture and replay on a remote bench.</summary>
 internal static class PacketRemoteCommands
 {
+    /// <summary>Builds the command that replays a pcap file through tcpreplay.</summary>
     public static string BuildReplayCommand(PacketSenderConfig configuration, string pcapPath) =>
         configuration.OperatingSystem == PacketOperatingSystem.Windows
             ? $"& {QuotePowerShell(configuration.TcpreplayPath)} {BuildReplayArguments(configuration, pcapPath, QuotePowerShell)}"
             : $"{QuoteBash(configuration.TcpreplayPath)} {BuildReplayArguments(configuration, pcapPath, QuoteBash)}";
 
+    /// <summary>Builds the command that creates the remote temporary directory.</summary>
     public static string BuildEnsureDirectoryCommand(PacketBenchConfig configuration) =>
         configuration.OperatingSystem == PacketOperatingSystem.Windows
             ? $"New-Item -ItemType Directory -Force {QuotePowerShell(configuration.RemoteTempDirectory)} | Out-Null"
             : $"mkdir -p {QuoteBash(configuration.RemoteTempDirectory)}";
 
+    /// <summary>Builds the command that starts dumpcap and waits for capture readiness.</summary>
     public static string BuildCaptureStartCommand(
         PacketReaderConfig configuration,
         string capturePath,
@@ -28,6 +32,7 @@ internal static class PacketRemoteCommands
             : BuildLinuxCaptureStart(configuration, arguments, pidPath, outputPath, errorPath);
     }
 
+    /// <summary>Builds the command that waits for dumpcap to finish or reach the timeout.</summary>
     public static string BuildCaptureWaitCommand(
         PacketReaderConfig configuration,
         string pidPath,
@@ -40,18 +45,22 @@ internal static class PacketRemoteCommands
             : BuildLinuxCaptureWaitCommand(pidPath, errorPath, timeoutMilliseconds);
     }
 
+    /// <summary>Builds the command that stops an active dumpcap process.</summary>
     public static string BuildCaptureStopCommand(PacketBenchConfig configuration, string pidPath) =>
         configuration.OperatingSystem == PacketOperatingSystem.Windows
             ? BuildWindowsCaptureStopCommand(pidPath)
             : BuildLinuxCaptureStopCommand(pidPath);
 
+    /// <summary>Builds the command that removes temporary packet files from the remote bench.</summary>
     public static string BuildDeleteCommand(PacketBenchConfig configuration, params string[] paths) =>
         configuration.OperatingSystem == PacketOperatingSystem.Windows
             ? $"Remove-Item -Force -ErrorAction SilentlyContinue {string.Join(",", paths.Select(QuotePowerShell))}"
             : $"rm -f {string.Join(" ", paths.Select(QuoteBash))}";
 
+    /// <summary>Quotes a value for use as a Bash shell argument.</summary>
     public static string QuoteBash(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
 
+    /// <summary>Quotes a value for use as a PowerShell argument.</summary>
     public static string QuotePowerShell(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 
     private static string BuildDumpcapArguments(PacketReaderConfig configuration, string capturePath)

@@ -3,8 +3,10 @@ using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
+/// <summary>Shared SSH connection and command execution support for packet protocols.</summary>
 internal static class PacketProtocolSupport
 {
+    /// <summary>Executes a command on an established SSH connection.</summary>
     public static SshCommand RunCommand(
         SshClient client,
         PacketBenchConfig configuration,
@@ -17,6 +19,7 @@ internal static class PacketProtocolSupport
         return command;
     }
 
+    /// <summary>Creates SSH connection settings from the packet bench authentication configuration.</summary>
     public static ConnectionInfo CreateConnection(PacketBenchConfig configuration)
     {
         var authenticationMethods = new List<AuthenticationMethod>();
