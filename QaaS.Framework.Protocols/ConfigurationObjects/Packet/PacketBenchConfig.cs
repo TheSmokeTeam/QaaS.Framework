@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using QaaS.Framework.Configurations.CustomValidationAttributes;
 
 namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
@@ -7,7 +8,7 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// Shared SSH and tool configuration for a packet bench.
 /// </summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public abstract record PacketBenchConfig : IValidatableObject
+public abstract record PacketBenchConfig
 {
     /// <summary>SSH hostname or address of the remote packet bench.</summary>
     [Required, Description("SSH hostname or address of the remote packet bench")]
@@ -22,11 +23,14 @@ public abstract record PacketBenchConfig : IValidatableObject
     public string Username { get; init; } = string.Empty;
 
     /// <summary>SSH password used to access the remote packet bench.</summary>
-    [Description("SSH password. Use Password or PrivateKeyPath")]
+    [RequiredIfAny(nameof(PrivateKeyPath), [null]),
+     Description("SSH password. Use Password or PrivateKeyPath")]
     public string? Password { get; init; }
 
     /// <summary>Local path to the SSH private key used to access the remote packet bench.</summary>
-    [Description("Local path to the SSH private key. Use PrivateKeyPath or Password")]
+    [RequiredIfAny(nameof(Password), [null]),
+     RequiredOrNullBasedOnOtherFieldsConfiguration([nameof(PrivateKeyPassphrase)], true),
+     Description("Local path to the SSH private key. Use PrivateKeyPath or Password")]
     public string? PrivateKeyPath { get; init; }
 
     /// <summary>Passphrase for the SSH private key.</summary>
@@ -53,19 +57,4 @@ public abstract record PacketBenchConfig : IValidatableObject
     /// <summary>Maximum number of seconds to wait for remote tool startup and commands.</summary>
     [Range(1, 300), DefaultValue(30), Description("Seconds to wait for remote tool startup and commands")]
     public int CommandTimeoutSeconds { get; init; } = 30;
-
-    /// <summary>Validates the remote bench authentication settings.</summary>
-    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public virtual IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        if (string.IsNullOrWhiteSpace(Password) && string.IsNullOrWhiteSpace(PrivateKeyPath))
-            yield return new ValidationResult(
-                "Configure Password or PrivateKeyPath for the remote bench SSH connection.",
-                [nameof(Password), nameof(PrivateKeyPath)]);
-
-        if (!string.IsNullOrWhiteSpace(PrivateKeyPassphrase) && string.IsNullOrWhiteSpace(PrivateKeyPath))
-            yield return new ValidationResult(
-                "PrivateKeyPassphrase requires PrivateKeyPath.",
-                [nameof(PrivateKeyPassphrase)]);
-    }
 }

@@ -111,6 +111,29 @@ public class PacketProtocolSelectionTests
         {
             Host = "bench",
             Username = "qaas",
+            CaptureInterface = "eth0",
+            CapturePacketCount = 1
+        };
+        var errors = new List<ValidationResult>();
+
+        var valid = Validator.TryValidateObject(
+            configuration,
+            new ValidationContext(configuration),
+            errors,
+            validateAllProperties: true);
+
+        Assert.That(valid, Is.False);
+        Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("Password"));
+    }
+
+    [Test]
+    public void ReaderConfiguration_RequiresACaptureStopCondition()
+    {
+        var configuration = new PacketReaderConfig
+        {
+            Host = "bench",
+            Username = "qaas",
+            Password = "secret",
             CaptureInterface = "eth0"
         };
         var errors = new List<ValidationResult>();
@@ -123,7 +146,6 @@ public class PacketProtocolSelectionTests
 
         Assert.That(valid, Is.False);
         Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("CapturePacketCount"));
-        Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("Password"));
     }
 
     [Test]
@@ -147,6 +169,30 @@ public class PacketProtocolSelectionTests
             validateAllProperties: true);
 
         Assert.That(valid, Is.False);
+    }
+
+    [Test]
+    public void BenchConfiguration_RequiresPrivateKeyWhenPassphraseIsConfigured()
+    {
+        var configuration = new PacketReaderConfig
+        {
+            Host = "bench",
+            Username = "qaas",
+            Password = "secret",
+            PrivateKeyPassphrase = "passphrase",
+            CaptureInterface = "eth0",
+            CapturePacketCount = 1
+        };
+        var errors = new List<ValidationResult>();
+
+        var valid = Validator.TryValidateObject(
+            configuration,
+            new ValidationContext(configuration),
+            errors,
+            validateAllProperties: true);
+
+        Assert.That(valid, Is.False);
+        Assert.That(errors.Select(error => error.MemberNames), Has.Some.Contains(nameof(PacketBenchConfig.PrivateKeyPath)));
     }
 
     [Test]
