@@ -280,6 +280,37 @@ public partial class TemporalProtocolTests
         client.Verify(StartEcho, Times.Once);
     }
 
+    [TestCase("")]
+    [TestCase("  ")]
+    public void RejectsBlankConfigurationSource(string source)
+    {
+        var config = Config with { ConfigurationDataSource = source };
+        Assert.Throws<ValidationException>(() =>
+            Validator.ValidateObject(config, new(config), validateAllProperties: true));
+    }
+
+    [Test]
+    public void SendsSeparateArgumentsAndRetainsOnlyPrimaryInputInEvidence()
+    {
+        var (client, handle) = AcceptEcho("configured");
+        handle.Setup(ReadResult).ReturnsAsync((IRawValue?)null);
+        using var protocol = CreateProtocol(client, TimeSpan.FromSeconds(5));
+        var body = new[] { 1, 2 };
+        var configuration = new { Limit = 3 };
+        var (sent, _) = protocol.Transact(new()
+        {
+            Body = new TemporalActivityArguments(body, configuration),
+            MetaData = new() { IoMatchIndex = 11 },
+        });
+        var arguments = (IReadOnlyCollection<object?>)client.Invocations.Single(call =>
+            call.Method.Name == nameof(ITemporalClient.StartActivityAsync)).Arguments[1];
+        Assert.That(arguments, Has.Count.EqualTo(2));
+        Assert.That(arguments.First(), Is.SameAs(body));
+        Assert.That(arguments.Last(), Is.SameAs(configuration));
+        Assert.That(sent.Body, Is.SameAs(body));
+        Assert.That(sent.MetaData!.IoMatchIndex, Is.EqualTo(11));
+    }
+
     [Test]
     public void RepeatsKeepOneArrayArgumentAndDistinctIdsAndReturnNullBody()
     {
