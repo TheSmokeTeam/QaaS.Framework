@@ -10,16 +10,25 @@ using RabbitMQ.Client.Events;
 
 namespace QaaS.Framework.Protocols.Protocols;
 
-public class RabbitMqProtocol : IReader, ISender, IDisposable
+public partial class RabbitMqProtocol : IReader, ISender, IChunkSender, IDisposable
 {
     private const string DefaultName = "QaaS";
     private readonly ILogger _logger;
     private readonly object _sendLock = new();
     private readonly bool _validateEveryOperation;
     private readonly bool _publisherConfirms;
-    private Channel<BasicGetResult>? _deliveries;
+    private Channel<Delivery>? _deliveries;
+    private volatile RabbitMq? _normalizedDefaults;
+    private readonly int _publisherChannelCount = 1;
+    private PublisherChannels? _publishers;
+
+    private readonly record struct Delivery(ulong Tag, RabbitMq Metadata, byte[] Body);
     private CancellationTokenSource? _subscriptionCancellation;
     private string? _consumerTag;
+    private int _disposed;
+    private readonly ushort _acknowledgementBatchSize = 1;
+    private int _pendingAcknowledgements;
+    private ulong _lastReadTag;
     private IConnection _connection = null!;
     private IChannel _channel = null!;
 
@@ -40,6 +49,12 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
         ExchangeName = configurations.ExchangeName ?? string.Empty;
         _queueName = configurations.QueueName;
         _rabbitMqReaderConfig = configurations;
+        _acknowledgementBatchSize = configurations.AcknowledgementBatchSize;
+        ArgumentOutOfRangeException.ThrowIfZero(_acknowledgementBatchSize, nameof(configurations.AcknowledgementBatchSize));
+        if (_acknowledgementBatchSize > 1 && !configurations.UseSubscription)
+            throw new ArgumentException("Batched acknowledgements require UseSubscription.");
+        if (_acknowledgementBatchSize > 1 && _acknowledgementBatchSize > configurations.PrefetchCount)
+            throw new ArgumentException("AcknowledgementBatchSize cannot exceed PrefetchCount.");
     }
 
     public RabbitMqProtocol(RabbitMqSenderConfig configurations, ILogger logger)
@@ -51,6 +66,9 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
         ExchangeName =
             configurations.QueueName != null ? string.Empty : configurations.ExchangeName!;
 
+        ArgumentOutOfRangeException.ThrowIfLessThan(configurations.PublisherChannelCount, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(configurations.PublisherChannelCount, (int)ushort.MaxValue);
+        _publisherChannelCount = configurations.PublisherChannelCount;
         _publisherConfirms = configurations.PublisherConfirms;
         _defaultMetaData = new RabbitMq
         {
@@ -112,142 +130,221 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
 
     public DetailedData<object>? Read(TimeSpan timeout)
     {
-        if (_deliveries == null && _validateEveryOperation)
-            _channel
-                .QueueDeclarePassiveAsync(_queueName ?? _defaultQueueName)
-                .GetAwaiter()
-                .GetResult();
+        if (_deliveries != null)
+        {
+            if (_acknowledgementBatchSize == 1)
+                return ReadDelivery(_deliveries.Reader, timeout);
+
+            // A multiple acknowledgement covers every preceding delivery on this
+            // channel. Keep the order even for callers issuing concurrent reads.
+            lock (_sendLock)
+            {
+                if (_pendingAcknowledgements < 0 || _subscriptionCancellation!.IsCancellationRequested)
+                    throw new InvalidOperationException("Reconnect before reading from this RabbitMQ subscription.");
+                return ReadDelivery(_deliveries.Reader, timeout);
+            }
+        }
+
+        if (_validateEveryOperation)
+            _channel.QueueDeclarePassiveAsync(_queueName ?? _defaultQueueName).GetAwaiter().GetResult();
 
         using var cancellation = new CancellationTokenSource(timeout);
         while (!cancellation.IsCancellationRequested)
         {
-            BasicGetResult? message;
-            if (_deliveries != null)
-            {
-                try
-                {
-                    message = _deliveries
-                        .Reader.ReadAsync(cancellation.Token)
-                        .AsTask()
-                        .GetAwaiter()
-                        .GetResult();
-                }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-                {
-                    return null;
-                }
-                _channel.BasicAckAsync(message.DeliveryTag, false).GetAwaiter().GetResult();
-            }
-            else
-                message = _channel
-                    .BasicGetAsync(_queueName ?? _defaultQueueName, true)
-                    .GetAwaiter()
-                    .GetResult();
-            if (message == null)
-                continue;
-            _logger.LogDebug("Read message in bytes from Queue {QueueName}", _queueName);
-            return new DetailedData<object>
-            {
-                Body = message.Body.ToArray(),
-                MetaData = new MetaData
-                {
-                    RabbitMq = new RabbitMq
-                    {
-                        RoutingKey = message.RoutingKey,
-                        AppId = message.BasicProperties.IsAppIdPresent()
-                            ? message.BasicProperties.AppId
-                            : null,
-                        ClusterId = message.BasicProperties.IsClusterIdPresent()
-                            ? message.BasicProperties.ClusterId
-                            : null,
-                        ContentEncoding = message.BasicProperties.IsContentEncodingPresent()
-                            ? message.BasicProperties.ContentEncoding
-                            : null,
-                        ContentType = message.BasicProperties.IsContentTypePresent()
-                            ? message.BasicProperties.ContentType
-                            : null,
-                        CorrelationId = message.BasicProperties.IsCorrelationIdPresent()
-                            ? message.BasicProperties.CorrelationId
-                            : null,
-                        DeliveryMode = message.BasicProperties.IsDeliveryModePresent()
-                            ? (int)message.BasicProperties.DeliveryMode
-                            : null,
-                        Expiration = message.BasicProperties.IsExpirationPresent()
-                            ? message.BasicProperties.Expiration
-                            : null,
-                        Headers = message.BasicProperties.IsHeadersPresent()
-                            ? message.BasicProperties.Headers
-                            : null,
-                        MessageId = message.BasicProperties.IsMessageIdPresent()
-                            ? message.BasicProperties.MessageId
-                            : null,
-                        Persistent = message.BasicProperties.IsDeliveryModePresent()
-                            ? message.BasicProperties.Persistent
-                            : null,
-                        Priority = message.BasicProperties.IsPriorityPresent()
-                            ? message.BasicProperties.Priority
-                            : null,
-                        ReplyTo = message.BasicProperties.IsReplyToPresent()
-                            ? message.BasicProperties.ReplyTo
-                            : null,
-                        TimestampUnixTime = message.BasicProperties.IsTimestampPresent()
-                            ? message.BasicProperties.Timestamp.UnixTime
-                            : null,
-                        Type = message.BasicProperties.IsTypePresent()
-                            ? message.BasicProperties.Type
-                            : null,
-                        UserId = message.BasicProperties.IsUserIdPresent()
-                            ? message.BasicProperties.UserId
-                            : null,
-                    },
-                },
-                Timestamp = DateTime.UtcNow,
-            };
+            var message = _channel
+                .BasicGetAsync(_queueName ?? _defaultQueueName, true)
+                .GetAwaiter()
+                .GetResult();
+            if (message != null)
+                return Received(message.Body.ToArray(), CaptureMetadata(message.RoutingKey, message.BasicProperties));
         }
-
         return null;
     }
 
-    public DetailedData<object> Send(Data<object> dataToSend)
+    private DetailedData<object>? ReadDelivery(ChannelReader<Delivery> reader, TimeSpan timeout)
     {
-        // RabbitMQ channels do not support concurrent publishing. Bound access even when
-        // a Runner action is configured with multiple workers.
-        lock (_sendLock)
-            return SendOnChannel(dataToSend);
+        // Buffered deliveries normally need neither a timer nor a task. Use the original
+        // cancellation path for zero and out-of-range timeouts before removing a message.
+        if (timeout.TotalMilliseconds is < 1 or >= uint.MaxValue || !reader.TryRead(out var delivery))
+        {
+            using var cancellation = new CancellationTokenSource(timeout);
+            FlushAcknowledgements();
+            if (cancellation.IsCancellationRequested)
+                return null;
+            try
+            {
+                delivery = reader.ReadAsync(cancellation.Token).AsTask().GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+
+        if (_acknowledgementBatchSize == 1)
+            Acknowledge(delivery.Tag, false);
+        else
+        {
+            _lastReadTag = delivery.Tag;
+            if (++_pendingAcknowledgements == _acknowledgementBatchSize)
+                FlushAcknowledgements();
+        }
+        return Received(delivery.Body, delivery.Metadata);
     }
 
-    private DetailedData<object> SendOnChannel(Data<object> dataToSend)
+    private void FlushAcknowledgements()
+    {
+        if (_pendingAcknowledgements <= 0)
+            return;
+
+        var multiple = _pendingAcknowledgements > 1;
+        // A failed write may already have reached the broker. Neither a retry nor a
+        // subsequent multiple acknowledgement is safe until a new subscription.
+        _pendingAcknowledgements = -1;
+        Acknowledge(_lastReadTag, multiple);
+        _pendingAcknowledgements = 0;
+    }
+
+    // Read is synchronous. A pooled ValueTask cannot be consumed until the write completes.
+    // The receipt timeout applies to waiting for a delivery, never to its acknowledgement.
+    private void Acknowledge(ulong tag, bool multiple) =>
+        _channel.BasicAckAsync(tag, multiple).AsTask().GetAwaiter().GetResult();
+
+    private void EndSubscription()
+    {
+        _subscriptionCancellation?.Cancel();
+        _deliveries?.Writer.TryComplete();
+        if (_acknowledgementBatchSize > 1)
+        {
+            lock (_sendLock)
+                FlushAcknowledgements();
+        }
+    }
+
+    private DetailedData<object> Received(byte[] body, RabbitMq metadata)
+    {
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Read message in bytes from Queue {QueueName}", _queueName);
+        return new DetailedData<object>
+        {
+            Body = body,
+            MetaData = new MetaData { RabbitMq = metadata },
+            Timestamp = DateTime.UtcNow,
+        };
+    }
+
+    private static RabbitMq CaptureMetadata(string routingKey, IReadOnlyBasicProperties properties) =>
+        new()
+        {
+            RoutingKey = routingKey,
+            AppId = properties.IsAppIdPresent()
+                ? properties.AppId
+                : null,
+            ClusterId = properties.IsClusterIdPresent()
+                ? properties.ClusterId
+                : null,
+            ContentEncoding = properties.IsContentEncodingPresent()
+                ? properties.ContentEncoding
+                : null,
+            ContentType = properties.IsContentTypePresent()
+                ? properties.ContentType
+                : null,
+            CorrelationId = properties.IsCorrelationIdPresent()
+                ? properties.CorrelationId
+                : null,
+            DeliveryMode = properties.IsDeliveryModePresent()
+                ? (int)properties.DeliveryMode
+                : null,
+            Expiration = properties.IsExpirationPresent()
+                ? properties.Expiration
+                : null,
+            Headers = properties.IsHeadersPresent()
+                ? properties.Headers
+                : null,
+            MessageId = properties.IsMessageIdPresent()
+                ? properties.MessageId
+                : null,
+            Persistent = properties.IsDeliveryModePresent()
+                ? properties.Persistent
+                : null,
+            Priority = properties.IsPriorityPresent()
+                ? properties.Priority
+                : null,
+            ReplyTo = properties.IsReplyToPresent()
+                ? properties.ReplyTo
+                : null,
+            TimestampUnixTime = properties.IsTimestampPresent()
+                ? properties.Timestamp.UnixTime
+                : null,
+            Type = properties.IsTypePresent()
+                ? properties.Type
+                : null,
+            UserId = properties.IsUserIdPresent()
+                ? properties.UserId
+                : null,
+        };
+
+    public DetailedData<object> Send(Data<object> dataToSend)
+    {
+        // All writes, including passive declarations and confirms, are exclusive to a channel.
+        if (_publishers is { } publishers)
+        {
+            var channel = publishers.Rent();
+            try
+            {
+                return SendOnChannel(channel, dataToSend, isolateHeaders: true);
+            }
+            finally
+            {
+                publishers.Return(channel);
+            }
+        }
+
+        lock (_sendLock)
+            return SendOnChannel(_channel, dataToSend, isolateHeaders: false);
+    }
+
+    private DetailedData<object> SendOnChannel(IChannel channel, Data<object> dataToSend, bool isolateHeaders)
+    {
+        // ISender is synchronous. An incomplete ValueTask can be backed by IValueTaskSource.
+        // Convert it to a Task before waiting for the write or its confirmation.
+        Publish(channel, dataToSend, isolateHeaders).AsTask().GetAwaiter().GetResult();
+        return Sent(dataToSend);
+    }
+
+    private ValueTask Publish(IChannel channel, Data<object> dataToSend, bool isolateHeaders)
     {
         var metadata = NormalizeRabbitMqMetadata(dataToSend.MetaData?.RabbitMq);
         var routingKey = metadata.RoutingKey ?? RoutingKey;
-        var body = dataToSend.CastObjectData<byte[]>().Body;
+        var body = dataToSend.GetByteBody();
 
         if (_validateEveryOperation && !string.IsNullOrEmpty(ExchangeName))
         {
-            _channel.ExchangeDeclarePassiveAsync(ExchangeName).GetAwaiter().GetResult(); // Before sending check if exchange exists
+            channel.ExchangeDeclarePassiveAsync(ExchangeName).GetAwaiter().GetResult(); // Before sending check if exchange exists
         }
 
         var basicProperties = CreateBasicProperties(metadata);
-        if (basicProperties == null)
+        if (isolateHeaders && basicProperties?.Headers is { } headers)
         {
-            _channel
-                .BasicPublishAsync(ExchangeName, routingKey, true, body)
-                .GetAwaiter()
-                .GetResult();
-        }
-        else
-        {
-            _channel
-                .BasicPublishAsync(ExchangeName, routingKey, true, basicProperties, body)
-                .GetAwaiter()
-                .GetResult(); // Assumes data is byte[]
+            // The client may inject confirmation or tracing headers. Overlapping writes
+            // need a private copy. Keep the existing dictionary on ordinary single sends.
+            var comparer = (headers as Dictionary<string, object?>)?.Comparer ?? StringComparer.Ordinal;
+            basicProperties.Headers = new Dictionary<string, object?>(headers, comparer);
         }
 
-        _logger.LogDebug(
-            "Sent message in bytes to Exchange {ExchangeName}, Queue {QueueName}",
-            ExchangeName,
-            _queueName
-        );
+        return basicProperties == null
+            ? channel.BasicPublishAsync(ExchangeName, routingKey, true, body)
+            : channel.BasicPublishAsync(ExchangeName, routingKey, true, basicProperties, body);
+    }
+
+    private DetailedData<object> Sent(Data<object> dataToSend)
+    {
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug(
+                "Sent message in bytes to Exchange {ExchangeName}, Queue {QueueName}",
+                ExchangeName,
+                _queueName
+            );
         return dataToSend.CloneDetailed();
     }
 
@@ -265,11 +362,17 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
             ?? throw new InvalidOperationException(
                 "RabbitMQ sender metadata defaults were not initialized."
             );
+        // Defaults without a header dictionary are immutable. Resolve them on the first
+        // send so invalid configuration still fails at send time, not during construction.
+        var cacheable = metadata == null && defaultMetadata.Headers == null;
+        if (cacheable && _normalizedDefaults is { } defaults)
+            return defaults;
+
         var resolvedDeliveryMode = metadata?.DeliveryMode ?? defaultMetadata.DeliveryMode;
         var resolvedPriority = metadata?.Priority ?? defaultMetadata.Priority;
         var resolvedTimestamp = metadata?.TimestampUnixTime ?? defaultMetadata.TimestampUnixTime;
 
-        return new RabbitMq
+        var normalized = new RabbitMq
         {
             RoutingKey = NormalizeOptionalString(metadata?.RoutingKey) ?? RoutingKey,
             AppId = NormalizeOptionalString(metadata?.AppId ?? defaultMetadata.AppId),
@@ -296,107 +399,48 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
             Type = NormalizeOptionalString(metadata?.Type ?? defaultMetadata.Type),
             UserId = NormalizeOptionalString(metadata?.UserId ?? defaultMetadata.UserId),
         };
+        if (cacheable)
+            _normalizedDefaults = normalized;
+        return normalized;
     }
 
     private static BasicProperties? CreateBasicProperties(RabbitMq metadata)
     {
-        var basicProperties = new BasicProperties();
-        var hasProperties = false;
-
-        SetOptionalStringProperty(
-            metadata.AppId,
-            value => basicProperties.AppId = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.ClusterId,
-            value => basicProperties.ClusterId = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.ContentEncoding,
-            value => basicProperties.ContentEncoding = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.ContentType,
-            value => basicProperties.ContentType = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.CorrelationId,
-            value => basicProperties.CorrelationId = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.Expiration,
-            value => basicProperties.Expiration = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.MessageId,
-            value => basicProperties.MessageId = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.ReplyTo,
-            value => basicProperties.ReplyTo = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.Type,
-            value => basicProperties.Type = value,
-            ref hasProperties
-        );
-        SetOptionalStringProperty(
-            metadata.UserId,
-            value => basicProperties.UserId = value,
-            ref hasProperties
-        );
-
+        // Allocate properties only when the client needs them. No setter delegates
+        // or mutable BasicProperties are shared between publishes.
+        BasicProperties? properties = null;
+        if (metadata.AppId != null)
+            (properties ??= new BasicProperties()).AppId = metadata.AppId;
+        if (metadata.ClusterId != null)
+            (properties ??= new BasicProperties()).ClusterId = metadata.ClusterId;
+        if (metadata.ContentEncoding != null)
+            (properties ??= new BasicProperties()).ContentEncoding = metadata.ContentEncoding;
+        if (metadata.ContentType != null)
+            (properties ??= new BasicProperties()).ContentType = metadata.ContentType;
+        if (metadata.CorrelationId != null)
+            (properties ??= new BasicProperties()).CorrelationId = metadata.CorrelationId;
+        if (metadata.Expiration != null)
+            (properties ??= new BasicProperties()).Expiration = metadata.Expiration;
+        if (metadata.MessageId != null)
+            (properties ??= new BasicProperties()).MessageId = metadata.MessageId;
+        if (metadata.ReplyTo != null)
+            (properties ??= new BasicProperties()).ReplyTo = metadata.ReplyTo;
+        if (metadata.Type != null)
+            (properties ??= new BasicProperties()).Type = metadata.Type;
+        if (metadata.UserId != null)
+            (properties ??= new BasicProperties()).UserId = metadata.UserId;
         if (metadata.Headers != null)
-        {
-            basicProperties.Headers = metadata.Headers;
-            hasProperties = true;
-        }
-
+            (properties ??= new BasicProperties()).Headers = metadata.Headers;
         if (metadata.DeliveryMode.HasValue)
-        {
-            basicProperties.DeliveryMode = (DeliveryModes)metadata.DeliveryMode.Value;
-            hasProperties = true;
-        }
+            (properties ??= new BasicProperties()).DeliveryMode = (DeliveryModes)metadata.DeliveryMode.Value;
         else if (metadata.Persistent.HasValue)
-        {
-            basicProperties.Persistent = metadata.Persistent.Value;
-            hasProperties = true;
-        }
-
+            (properties ??= new BasicProperties()).Persistent = metadata.Persistent.Value;
         if (metadata.Priority.HasValue)
-        {
-            basicProperties.Priority = (byte)metadata.Priority.Value;
-            hasProperties = true;
-        }
-
+            (properties ??= new BasicProperties()).Priority = (byte)metadata.Priority.Value;
         if (metadata.TimestampUnixTime.HasValue)
-        {
-            basicProperties.Timestamp = new AmqpTimestamp(metadata.TimestampUnixTime.Value);
-            hasProperties = true;
-        }
+            (properties ??= new BasicProperties()).Timestamp = new AmqpTimestamp(metadata.TimestampUnixTime.Value);
 
-        return hasProperties ? basicProperties : null;
-    }
-
-    private static void SetOptionalStringProperty(
-        string? value,
-        Action<string> setProperty,
-        ref bool hasProperties
-    )
-    {
-        if (value == null)
-            return;
-
-        setProperty(value);
-        hasProperties = true;
+        return properties;
     }
 
     private static int? NormalizeDeliveryMode(int? value)
@@ -443,24 +487,39 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
 
     public void Dispose()
     {
-        _subscriptionCancellation?.Cancel();
-        _deliveries?.Writer.TryComplete();
-        _channel?.Dispose();
-        _connection?.Dispose();
-        _subscriptionCancellation?.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        try
+        {
+            Finish(disposing: true);
+        }
+        finally
+        {
+            _subscriptionCancellation?.Dispose();
+        }
     }
+
+    // ISender and IReader expose synchronous connection lifecycles.
+    private IChannel OpenChannel() => _connection
+        .CreateChannelAsync(_publisherConfirms ? new CreateChannelOptions(true, true) : null)
+        .GetAwaiter()
+        .GetResult();
 
     public void Connect()
     {
         _connection = ConnectionFactory.CreateConnectionAsync().GetAwaiter().GetResult();
-        _channel = _connection
-            .CreateChannelAsync(_publisherConfirms ? new CreateChannelOptions(true, true) : null)
-            .GetAwaiter()
-            .GetResult();
+        Volatile.Write(ref _disposed, 0);
+        _channel = OpenChannel();
         if (_rabbitMqReaderConfig == null)
         {
             if (!_validateEveryOperation && !string.IsNullOrEmpty(ExchangeName))
                 _channel.ExchangeDeclarePassiveAsync(ExchangeName).GetAwaiter().GetResult();
+            if (_publisherChannelCount > 1)
+            {
+                var negotiated = _connection.ChannelMax;
+                var limit = negotiated == 0 ? _publisherChannelCount : Math.Min(negotiated, _publisherChannelCount);
+                _publishers = new PublisherChannels(_channel, limit, OpenChannel);
+            }
             return;
         }
 
@@ -492,10 +551,11 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
     private void StartSubscription(string queue)
     {
         var capacity = _rabbitMqReaderConfig!.PrefetchCount;
-        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, (ushort)1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, _acknowledgementBatchSize);
+        _pendingAcknowledgements = 0;
         _subscriptionCancellation?.Dispose();
         var cancellation = _subscriptionCancellation = new CancellationTokenSource();
-        var deliveries = _deliveries = Channel.CreateBounded<BasicGetResult>(
+        var deliveries = _deliveries = Channel.CreateBounded<Delivery>(
             new BoundedChannelOptions(capacity)
             {
                 SingleWriter = true,
@@ -508,15 +568,13 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
         consumer.ReceivedAsync += async (_, delivery) =>
         {
             // The RabbitMQ receive memory is valid only during the callback.
-            var copy = new BasicGetResult(
+            var copy = new Delivery(
                 delivery.DeliveryTag,
-                delivery.Redelivered,
-                delivery.Exchange,
-                delivery.RoutingKey,
-                0,
-                new BasicProperties(delivery.BasicProperties),
+                CaptureMetadata(delivery.RoutingKey, delivery.BasicProperties),
                 delivery.Body.ToArray()
             );
+            if (deliveries.Writer.TryWrite(copy))
+                return;
             try
             {
                 await deliveries.Writer.WriteAsync(copy, cancellation.Token).ConfigureAwait(false);
@@ -589,12 +647,19 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
         return arguments;
     }
 
-    public void Disconnect()
+    public void Disconnect() => Finish(disposing: false);
+
+    private void Finish(bool disposing)
     {
-        _subscriptionCancellation?.Cancel();
-        _deliveries?.Writer.TryComplete();
+        var drained = false;
         try
         {
+            EndSubscription();
+            _publishers?.Dispose();
+            drained = true;
+            if (disposing)
+                return;
+
             if (_consumerTag != null)
             {
                 _channel.BasicCancelAsync(_consumerTag).GetAwaiter().GetResult();
@@ -605,13 +670,37 @@ public class RabbitMqProtocol : IReader, ISender, IDisposable
         }
         finally
         {
+            CloseTransport(disposing, drained);
+        }
+    }
+
+    private void CloseTransport(bool disposing, bool drained)
+    {
+        // A failed acknowledgement or publisher drain determines delivery status.
+        // Keep that error primary, and report any additional cleanup failures.
+        try
+        {
+            if (disposing)
+                _channel?.Dispose();
+            else
+                _channel.CloseAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception cleanup) when (!drained)
+        {
+            _logger.LogWarning(cleanup, "Failed to close RabbitMQ channel after a delivery failure");
+        }
+        finally
+        {
             try
             {
-                _channel.CloseAsync().GetAwaiter().GetResult();
+                if (disposing)
+                    _connection?.Dispose();
+                else
+                    _connection.CloseAsync().GetAwaiter().GetResult();
             }
-            finally
+            catch (Exception cleanup) when (!drained)
             {
-                _connection.CloseAsync().GetAwaiter().GetResult();
+                _logger.LogWarning(cleanup, "Failed to close RabbitMQ connection after a delivery failure");
             }
         }
     }

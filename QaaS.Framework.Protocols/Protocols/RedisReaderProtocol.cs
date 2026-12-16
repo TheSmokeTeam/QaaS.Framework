@@ -25,8 +25,9 @@ public class RedisReaderProtocol(RedisReaderConfig configuration, ILogger logger
             var data = TryRead();
             if (data != null)
             {
-                logger.LogDebug("Consumed redis item from key {RedisKey} using {RedisDataType}",
-                    configuration.Key, configuration.RedisDataType);
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug("Consumed redis item from key {RedisKey} using {RedisDataType}",
+                        configuration.Key, configuration.RedisDataType);
                 return data;
             }
 

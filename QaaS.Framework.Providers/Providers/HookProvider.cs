@@ -12,6 +12,7 @@ public class HookProvider<THook> : IHookProvider<THook> where THook : IHook
     private readonly Context _context;
     private readonly Assembly[] _hookAssemblies;
     private readonly Lock _hookTypeCacheLock = new();
+    private readonly Lazy<Assembly[]> _candidateAssemblies;
     private readonly IByNameObjectCreator _objectCreator;
     private readonly Type[] _supportedHookTypes;
     private readonly Dictionary<string, Type[]> _supportedHookTypesByAssembly = new(StringComparer.Ordinal);
@@ -26,6 +27,11 @@ public class HookProvider<THook> : IHookProvider<THook> where THook : IHook
         _context = context;
         _objectCreator = objectCreator;
         _hookAssemblies = GetHookAssemblies().ToArray();
+        // Custom creators define their own type predicate. They must see all assemblies.
+        _candidateAssemblies = new Lazy<Assembly[]>(() =>
+            _objectCreator.GetType() == typeof(ByNameObjectCreator)
+                ? ByNameObjectCreator.GetImplementationCandidates(typeof(IHook), _hookAssemblies)
+                : _hookAssemblies);
         _supportedHookTypes = [];
     }
 
@@ -205,7 +211,7 @@ public class HookProvider<THook> : IHookProvider<THook> where THook : IHook
         if (isExactTypeName)
         {
             Type? fullNameMatch = null;
-            foreach (var hookAssembly in _hookAssemblies)
+            foreach (var hookAssembly in _candidateAssemblies.Value)
             {
                 var fullNameMatchesInAssembly = GetSupportedHookTypesFromAssembly(hookAssembly)
                     .Where(type => string.Equals(type.FullName, instanceName, StringComparison.Ordinal) ||
@@ -237,7 +243,7 @@ public class HookProvider<THook> : IHookProvider<THook> where THook : IHook
         }
 
         var simpleNameMatches = new List<Type>();
-        foreach (var hookAssembly in _hookAssemblies)
+        foreach (var hookAssembly in _candidateAssemblies.Value)
         {
             var simpleNameMatchesInAssembly = GetSupportedHookTypesFromAssembly(hookAssembly)
                 .Where(type => string.Equals(type.Name, instanceName, StringComparison.Ordinal))

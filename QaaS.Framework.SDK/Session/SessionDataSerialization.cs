@@ -54,14 +54,35 @@ public static class  SessionDataSerialization
                     Body = item.Body
                 }).ToList()
             };
-        return deserializedCommunicationData with { Data = serializedCommunicationData.Data.Select(item => 
-            new DetailedData<object>
+        // A single action usually has one body type throughout a capture. Keep
+        // only the last lookup for this replay so collectible assemblies are not
+        // pinned, and preserve GetConfiguredType's entry-assembly initialization.
+        string? assemblyName = null;
+        string? typeName = null;
+        Type? resolved = null;
+        ArgumentNullException.ThrowIfNull(serializedCommunicationData.Data, "source");
+        var data = new List<DetailedData<object>>(serializedCommunicationData.Data.Count);
+        foreach (var item in serializedCommunicationData.Data)
+        {
+            var config = item.Type;
+            if (config != null &&
+                (resolved == null || config.AssemblyName == null ||
+                 config.AssemblyName != assemblyName || config.TypeFullName != typeName))
+            {
+                resolved = config.GetConfiguredType();
+                assemblyName = config.AssemblyName;
+                typeName = config.TypeFullName;
+            }
+
+            data.Add(new DetailedData<object>
             {
                 MetaData = item.MetaData,
-                Timestamp = item.Timestamp, 
-                Body = deserializer.Deserialize(item.Body, item.Type?.GetConfiguredType()) 
-            }).ToList()
-        };
+                Timestamp = item.Timestamp,
+                Body = deserializer.Deserialize(item.Body, config == null ? null : resolved)
+            });
+        }
+
+        return deserializedCommunicationData with { Data = data };
     }
     
     /// <summary>

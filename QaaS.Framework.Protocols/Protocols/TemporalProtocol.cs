@@ -203,7 +203,10 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     /// <summary>Starts one activity with a unique ID, waits on its accepted handle, and correlates the result to the input.</summary>
     /// <remarks>A local timeout or shutdown interrupts the wait. An unacknowledged start is never replayed,
     /// and an accepted execution continues under its remote timeout.</remarks>
-    private async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(
+    /// <param name="input">One request with the payload and metadata to correlate.</param>
+    /// <returns>The same request and result pair as <see cref="Transact"/>.</returns>
+    /// <qaas-docs group="Framework APIs" subgroup="Protocols" />
+    public async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(
         Data<object> input
     )
     {
@@ -223,12 +226,13 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
         try
         {
             cancel.CancelAfter(_timeout);
-            _logger.LogInformation(
-                "Starting Temporal activity {ActivityName} with ID {ActivityId} on queue {TaskQueue}",
-                _activity,
-                id,
-                _queue
-            );
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation(
+                    "Starting Temporal activity {ActivityName} with ID {ActivityId} on queue {TaskQueue}",
+                    _activity,
+                    id,
+                    _queue
+                );
             IReadOnlyCollection<object?> arguments;
             if (input.Body is TemporalActivityArguments pair)
             {
@@ -252,11 +256,12 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             var handle = await start.WaitAsync(cancel.Token).ConfigureAwait(false);
             runId = handle.RunId;
             stage = "result";
-            _logger.LogInformation(
-                "Accepted Temporal activity {ActivityId}, run {RunId}, waiting for result",
-                id,
-                runId
-            );
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation(
+                    "Accepted Temporal activity {ActivityId}, run {RunId}, waiting for result",
+                    id,
+                    runId
+                );
             // The local result budget starts at acceptance. Cancelling a poll leaves the remote execution running.
             cancel.CancelAfter(_timeout);
             var read = handle.GetResultAsync<IRawValue?>(
@@ -266,16 +271,21 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             var raw = await read.WaitAsync(cancel.Token).ConfigureAwait(false);
             stage = "decode";
             var result = Decode(raw);
-            _logger.LogInformation(
-                "Completed Temporal activity {ActivityId}, run {RunId}, after {ElapsedMs} ms",
-                id,
-                runId,
-                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds
-            );
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation(
+                    "Completed Temporal activity {ActivityId}, run {RunId}, after {ElapsedMs} ms",
+                    id,
+                    runId,
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds
+                );
             var identity = new Temporal(id, runId);
-            var request = input.CloneDetailed(started) with
+            var request = new DetailedData<object>
             {
-                MetaData = (input.MetaData ?? new()) with { Temporal = identity },
+                Body = input.Body,
+                Timestamp = started,
+                MetaData = input.MetaData == null
+                    ? new() { Temporal = identity }
+                    : input.MetaData with { Temporal = identity },
             };
             return new(
                 request,
@@ -378,7 +388,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
             return null;
         var binary =
             raw.Payload.Metadata.TryGetValue("encoding", out var encoding)
-            && encoding.ToStringUtf8() == "binary/plain";
+            && encoding.Span.SequenceEqual("binary/plain"u8);
         var result = DataConverter.Default.PayloadConverter.ToValue(
             raw.Payload,
             binary ? typeof(byte[]) : typeof(object)

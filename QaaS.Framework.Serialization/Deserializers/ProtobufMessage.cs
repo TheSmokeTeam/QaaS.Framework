@@ -14,9 +14,10 @@ public class ProtobufMessage: IDeserializer
         if (deserializeType == null) throw new ArgumentException(
             "ProtobufMessage deserialization is not possible without specifying " +
             "a specific Protobuf Message object to deserialize to");
-        using var dataMemoryStream = new MemoryStream(data);
         var deserializedData = (IMessage)Activator.CreateInstance(deserializeType, true)!;
-        deserializedData.MergeFrom(dataMemoryStream);
+        // Decode directly from the existing array. Unlike the span overload this also
+        // supports messages generated before IBufferMessage was introduced.
+        deserializedData.MergeFrom(data);
         return deserializedData;
     }
 }
