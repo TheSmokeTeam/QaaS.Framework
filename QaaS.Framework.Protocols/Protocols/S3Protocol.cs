@@ -193,18 +193,18 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
         var objectKey = dataToSend.MetaData?.Storage?.Key is { Length: > 0 } metadataKey
             ? _senderConfig!.Prefix + metadataKey
             : Generator.GenerateObjectName();
-        _logger.LogDebug(
-            "Uploading S3 object {ObjectKey} to bucket {BucketName}. Payload bytes: {PayloadLength}.",
-            objectKey,
-            _senderConfig!.StorageBucket,
-            dataToSend.CastObjectData<byte[]>().Body?.Length ?? 0
-        );
+        var payload = dataToSend.GetByteBody() ?? [];
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug(
+                "Uploading S3 object {ObjectKey} to bucket {BucketName}. Payload bytes: {PayloadLength}.",
+                objectKey,
+                _senderConfig!.StorageBucket,
+                payload.Length
+            );
         S3Extentions.RunS3OperationWithRetryMechanism(
             () =>
             {
-                using var memoryStream = new MemoryStream(
-                    dataToSend.CastObjectData<byte[]>().Body ?? []
-                ); // Assumes data is byte[]
+                using var memoryStream = new MemoryStream(payload);
                 var putObjectRequest = new PutObjectRequest
                 {
                     BucketName = _senderConfig!.StorageBucket,
@@ -220,11 +220,12 @@ public class S3Protocol : IChunkReader, ISender, IDisposable
             maxRetryCount: _senderConfig!.Retries,
             logger: _logger
         );
-        _logger.LogInformation(
-            "Finished uploading S3 object {ObjectKey} to bucket {BucketName}.",
-            objectKey,
-            _senderConfig.StorageBucket
-        );
+        if (_logger.IsEnabled(LogLevel.Information))
+            _logger.LogInformation(
+                "Finished uploading S3 object {ObjectKey} to bucket {BucketName}.",
+                objectKey,
+                _senderConfig.StorageBucket
+            );
         return dataToSend.CloneDetailed();
     }
 

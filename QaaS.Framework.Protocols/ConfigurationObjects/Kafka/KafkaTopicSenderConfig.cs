@@ -7,6 +7,21 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Kafka;
 
 public record KafkaTopicSenderConfig : BaseKafkaTopicProtocolConfig, ISenderConfig
 {
+    /// <summary>
+    /// Zero keeps the client's background event thread. A positive value services
+    /// delivery reports on the publishing thread every N sends and when flushing.
+    /// </summary>
+    [
+        Range(0, int.MaxValue),
+        DefaultValue(0),
+        Description(
+            "Poll Kafka client events on the sending thread every N messages. Leave at 0 for background polling. "
+                + "Positive values can reduce shutdown time for short runs but defer callbacks during idle periods. "
+                + "Disconnect still flushes outstanding messages and delivery reports."
+        )
+    ]
+    public int ManualPollIntervalMessages { get; set; }
+
     [
         Description(
             "Optional producer batching delay in milliseconds. Omitted uses the Kafka client default."

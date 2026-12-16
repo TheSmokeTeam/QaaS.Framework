@@ -28,9 +28,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
         if (!configuration.UseTransactions)
         {
             var batch = _redisDb.CreateBatch();
-            var commands = toSend
-                .Select(message => QueueCommand(batch, message.CastObjectData<byte[]>()))
-                .ToArray();
+            var commands = QueueCommands(batch, toSend);
             batch.Execute();
             // A pipeline has no rollback. Never replay successful commands after a partial failure.
             Task.WhenAll(commands).GetAwaiter().GetResult();
@@ -42,14 +40,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
             // Build a fresh transaction for every attempt: a StackExchange.Redis ITransaction cannot be
             // re-executed once it has run, so reusing one across retries would send an empty/invalid batch.
             var redisTransaction = _redisDb.CreateTransaction();
-            var commands = toSend
-                .Select(message =>
-                    AddToRedisTransactionByRedisType(
-                        ref redisTransaction,
-                        message.CastObjectData<byte[]>()
-                    )
-                )
-                .ToArray();
+            var commands = QueueCommands(redisTransaction, toSend);
             try
             {
                 var result = redisTransaction.ExecuteAsync();
@@ -70,7 +61,8 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
             // EXEC success alone does not mean every command succeeded. Observe command errors
             // outside the retry block: MULTI/EXEC does not roll back successful sibling commands.
             Task.WhenAll(commands).GetAwaiter().GetResult();
-            logger.LogDebug("Sent batch of size {BatchSize} to Redis successfully", toSend.Length);
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug("Sent batch of size {BatchSize} to Redis successfully", toSend.Length);
             return toSend.Select(message => message.CloneDetailed()).ToImmutableList();
         }
 
@@ -79,20 +71,84 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
 
     public SerializationType? GetSerializationType() => null;
 
-    private Task AddToRedisTransactionByRedisType(
-        ref ITransaction redisTransaction,
-        Data<byte[]> dataToSend
-    ) => QueueCommand(redisTransaction, dataToSend);
-
-    private Task QueueCommand(IDatabaseAsync redisTransaction, Data<byte[]> dataToSend)
+    private Task[] QueueCommands(IDatabaseAsync batch, Data<object>[] items)
     {
+        if (configuration.CombineSameKeyWrites && TryCombine(batch, items) is { } combined)
+            return [combined];
+
+        var commands = new Task[items.Length];
+        for (var i = 0; i < items.Length; i++)
+            commands[i] = QueueCommand(batch, items[i]);
+        return commands;
+    }
+
+    private Task? TryCombine(IDatabaseAsync batch, Data<object>[] items)
+    {
+        var type = configuration.RedisDataType;
+        if (
+            type == RedisDataType.SetString
+            || configuration.When != When.Always
+            || configuration.CommandFlags != CommandFlags.None
+            || items.Length < 2
+            || items[0]?.MetaData?.Redis?.Key is not { } key
+        )
+            return null;
+
+        // Validate before queuing anything. Fall back to the ordinary path for malformed
+        // rows so validation order, diagnostics and server-side errors stay intact.
+        foreach (var item in items)
+        {
+            if (item?.MetaData?.Redis is not { } metadata || metadata.Key != key || item.Body is not byte[])
+                return null;
+
+            switch (type)
+            {
+                case RedisDataType.HashSet when metadata.HashField is null:
+                case RedisDataType.SortedSetAdd when metadata.SetScore is not { } score || !double.IsFinite(score):
+                case RedisDataType.GeoAdd when metadata.GeoLongitude is not (>= -180 and <= 180)
+                    || metadata.GeoLatitude is not (>= -85.05112878 and <= 85.05112878):
+                    return null;
+            }
+        }
+
+        // Redis applies the arguments in order, including repeated members and fields.
+        // LPUSH prepends each argument in turn. Do not reverse the input here.
+        static RedisValue Body(Data<object> row) => (byte[])row.Body!;
+        return type switch
+        {
+            RedisDataType.ListLeftPush => batch.ListLeftPushAsync(key, Array.ConvertAll(items, Body)),
+            RedisDataType.ListRightPush => batch.ListRightPushAsync(key, Array.ConvertAll(items, Body)),
+            RedisDataType.SetAdd => batch.SetAddAsync(key, Array.ConvertAll(items, Body)),
+            RedisDataType.HashSet => batch.HashSetAsync(
+                key,
+                Array.ConvertAll(items, static row => new HashEntry(row.MetaData!.Redis!.HashField, Body(row)))
+            ),
+            RedisDataType.SortedSetAdd => batch.SortedSetAddAsync(
+                key,
+                Array.ConvertAll(items, static row => new SortedSetEntry(Body(row), row.MetaData!.Redis!.SetScore!.Value))
+            ),
+            RedisDataType.GeoAdd => batch.GeoAddAsync(
+                key,
+                Array.ConvertAll(items, static row => new GeoEntry(
+                    row.MetaData!.Redis!.GeoLongitude!.Value,
+                    row.MetaData.Redis.GeoLatitude!.Value,
+                    Body(row)
+                ))
+            ),
+            _ => null,
+        };
+    }
+
+    private Task QueueCommand(IDatabaseAsync redisTransaction, Data<object> dataToSend)
+    {
+        var body = dataToSend.GetByteBody();
         var redisKey = dataToSend.MetaData?.Redis?.Key;
         switch (configuration.RedisDataType)
         {
             case RedisDataType.SetString:
                 return redisTransaction.StringSetAsync(
                     redisKey,
-                    dataToSend.Body,
+                    body,
                     when: configuration.When,
                     flags: configuration.CommandFlags
                 );
@@ -100,7 +156,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
             case RedisDataType.ListLeftPush:
                 return redisTransaction.ListLeftPushAsync(
                     redisKey,
-                    dataToSend.Body,
+                    body,
                     when: configuration.When,
                     flags: configuration.CommandFlags
                 );
@@ -108,13 +164,13 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
             case RedisDataType.ListRightPush:
                 return redisTransaction.ListRightPushAsync(
                     redisKey,
-                    dataToSend.Body,
+                    body,
                     configuration.When,
                     flags: configuration.CommandFlags
                 );
 
             case RedisDataType.SetAdd:
-                return redisTransaction.SetAddAsync(redisKey, dataToSend.Body);
+                return redisTransaction.SetAddAsync(redisKey, body);
 
             case RedisDataType.HashSet:
                 var hashEntries = new HashEntry[]
@@ -124,7 +180,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
                             ?? throw new ArgumentException(
                                 $"Hash field missing for {RedisDataType.HashSet} action"
                             ),
-                        dataToSend.Body
+                        body
                     ),
                 };
                 return redisTransaction.HashSetAsync(
@@ -136,7 +192,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
             case RedisDataType.SortedSetAdd:
                 return redisTransaction.SortedSetAddAsync(
                     redisKey,
-                    dataToSend.Body,
+                    body,
                     dataToSend.MetaData?.Redis?.SetScore
                         ?? throw new ArgumentException(
                             $"Set score missing for {RedisDataType.SortedSetAdd} action"
@@ -156,7 +212,7 @@ public class RedisProtocol(RedisSenderConfig configuration, ILogger logger) : IC
                             ?? throw new ArgumentException(
                                 $"Geo latitude missing for {RedisDataType.GeoAdd} action"
                             ),
-                        dataToSend.Body
+                        body
                     ),
                     flags: configuration.CommandFlags
                 );

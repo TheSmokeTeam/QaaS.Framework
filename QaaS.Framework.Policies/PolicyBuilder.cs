@@ -176,6 +176,8 @@ public class PolicyBuilder : ICloneable<PolicyBuilder>
         {
             CountPolicyConfig => new CountPolicy(Count!.Count),
             TimeoutPolicyConfig => new TimeoutPolicy(Timeout!.TimeoutMs),
+            LoadBalancePolicyConfig { MaxBurstSize: { } burst } config =>
+                new BurstLoadBalancePolicy(config.Rate!.Value, config.TimeIntervalMs, burst),
             LoadBalancePolicyConfig => new LoadBalancePolicy(LoadBalance!.Rate!.Value, LoadBalance!.TimeIntervalMs),
             AdvancedLoadBalancePolicyConfig => new AdvancedLoadBalancePolicy(AdvancedLoadBalance!.Stages!),
             IncreasingLoadBalancePolicyConfig => new IncreasingLoadBalancePolicy(IncreasingLoadBalance!.StartRate!.Value,

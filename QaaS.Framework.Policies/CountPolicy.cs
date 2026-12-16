@@ -4,7 +4,7 @@ namespace QaaS.Framework.Policies;
 
 public class CountPolicy : Policy
 {
-    private int _maxAmountOfMessages;
+    private readonly int _maxAmountOfMessages;
     private int _counter;
 
     public CountPolicy(int maxAmountOfMessages) => _maxAmountOfMessages = maxAmountOfMessages;
@@ -15,8 +15,8 @@ public class CountPolicy : Policy
 
     protected override void RunThis()
     {
-        _counter++;
-        if (_counter >= _maxAmountOfMessages)
-            throw new CountStopException(_counter, CommunicationType.read);
+        var count = Interlocked.Increment(ref _counter);
+        if (count >= _maxAmountOfMessages)
+            throw new CountStopException(count, CommunicationType.read);
     }
 }

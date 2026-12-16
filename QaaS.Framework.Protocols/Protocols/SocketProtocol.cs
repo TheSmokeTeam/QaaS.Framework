@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.Socket;
@@ -44,13 +46,16 @@ public class SocketProtocol : IReader, ISender, IDisposable
         )
         {
             SendBufferSize = configuration.BufferSize,
-            NoDelay = !configuration.NagleAlgorithm,
-            LingerState = new LingerOption(
-                configuration.LingerTimeSeconds.HasValue,
-                configuration.LingerTimeSeconds ?? 0
-            ),
             SendTimeout = configuration.SendTimeoutMs,
         };
+        if (configuration.SocketType == SocketType.Stream)
+        {
+            _socket.NoDelay = !configuration.NagleAlgorithm;
+            _socket.LingerState = new LingerOption(
+                configuration.LingerTimeSeconds.HasValue,
+                configuration.LingerTimeSeconds ?? 0
+            );
+        }
         _socketHost = configuration.Host;
         _socketPort = configuration.Port;
     }
@@ -59,17 +64,22 @@ public class SocketProtocol : IReader, ISender, IDisposable
 
     public DetailedData<object>? Read(TimeSpan timeout)
     {
-        using var cancellation = new CancellationTokenSource(timeout);
-        var timeoutToken = cancellation.Token;
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
-        // Initializing a cancellation token.
-        // While the cancellation token is running, continue to read.
-        while (!timeoutToken.IsCancellationRequested)
+        // Poll already waits against this deadline. Avoid scheduling a timer per packet.
+        // Keep the runtime's validation and cancellation rules for special timeouts.
+        using var specialTimeout = timeout.TotalMilliseconds is >= 1 and < uint.MaxValue
+            ? null
+            : new CancellationTokenSource(timeout);
+        var start = Stopwatch.GetTimestamp();
+        while (
+            specialTimeout is null
+                ? Stopwatch.GetElapsedTime(start) < timeout
+                : !specialTimeout.IsCancellationRequested
+        )
         {
             // Getting the message buffer from Socket communication.
             if (_socket is { Available: 0, Connected: true })
             {
-                var remaining = timeout - elapsed.Elapsed;
+                var remaining = timeout - Stopwatch.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero)
                     return null;
                 if (
@@ -80,17 +90,18 @@ public class SocketProtocol : IReader, ISender, IDisposable
                 )
                     continue;
             }
-            var message = GetMessage();
+            var message = ReceivePayload();
             if (message.Length <= 0)
             {
                 if (_socket?.SocketType == SocketType.Stream)
                     return null;
                 continue;
             }
-            _logger.LogDebug("Received {NumberOfReceivedBytes} bytes from socket", message.Length);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Received {NumberOfReceivedBytes} bytes from socket", message.Length);
             return new DetailedData<object>
             {
-                Body = message.ToArray(),
+                Body = message,
                 Timestamp = DateTime.UtcNow,
             };
         }
@@ -98,37 +109,63 @@ public class SocketProtocol : IReader, ISender, IDisposable
         return null;
     }
 
-    /// <summary>
-    /// Method to receive message from Socket connection, overridable for
-    /// mocking and implementing other Socket connection data fetches.
-    /// </summary>
-    /// <returns>Buffer read from Socket connection, truncated to the number of bytes actually received.</returns>
-    protected virtual Span<byte> GetMessage()
+    private byte[] ReceivePayload()
     {
-        var message = new Span<byte>(new byte[_bufferSize!.Value]);
-        // Return only the bytes received. A zero-byte stream read indicates graceful closure.
-        var bytesReceived = _socket!.Receive(message);
-        return message[..bytesReceived];
+        // Subclasses own the span returned by their virtual reader. Never pool it.
+        if (GetType() != typeof(SocketProtocol))
+            return GetMessage().ToArray();
+
+        var length = _bufferSize!.Value;
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            // A pool bucket can exceed the configured message boundary.
+            return Receive(buffer.AsSpan(0, length)).ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    /// <summary>
+    /// Receives one socket buffer. Overrides may supply their own message source.
+    /// </summary>
+    protected virtual Span<byte> GetMessage() => Receive(new byte[_bufferSize!.Value]);
+
+    private Span<byte> Receive(Span<byte> buffer)
+    {
+        var bytesReceived = _socket!.Receive(buffer);
+        return buffer[..bytesReceived];
     }
 
     public DetailedData<object> Send(Data<object> dataToSend)
     {
-        var body = dataToSend.CastObjectData<byte[]>().Body ?? [];
+        var body = dataToSend.GetByteBody() ?? [];
         lock (_sendLock)
             SendAll(
                 body.Length,
                 _socket!.SocketType == SocketType.Stream,
-                (offset, count) => _socket.Send(body, offset, count, SocketFlags.None)
+                (Socket: _socket, Body: body),
+                static (state, offset, count) => state.Socket.Send(state.Body, offset, count, SocketFlags.None)
             );
         return dataToSend.CloneDetailed();
     }
 
-    internal static void SendAll(int length, bool stream, Func<int, int, int> send)
+    internal static void SendAll(int length, bool stream, Func<int, int, int> send) =>
+        SendAll(length, stream, send, static (callback, offset, count) => callback(offset, count));
+
+    private static void SendAll<TState>(
+        int length,
+        bool stream,
+        TState state,
+        Func<TState, int, int, int> send
+    )
     {
         var offset = 0;
         do
         {
-            var written = send(offset, length - offset);
+            var written = send(state, offset, length - offset);
             if (written < 0 || written > length - offset || (written == 0 && offset < length))
                 throw new IOException("Socket closed before the entire payload was sent.");
             offset += written;

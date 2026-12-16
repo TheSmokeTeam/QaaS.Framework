@@ -91,11 +91,7 @@ public class OracleSqlProtocol : BaseSqlProtocol<OracleConnection>, ISender
         bulkCopy.WriteToServer(chunkData);
     }
 
-    public DetailedData<object> Send(Data<object> dataToSend)
-    {
-        RowInsertIntoTable(GetDataTableFromRawDataChunk([dataToSend]));
-        return dataToSend.CloneDetailed();
-    }
+    public DetailedData<object> Send(Data<object> dataToSend) => SendSingleRow(dataToSend);
 
     /// <inheritdoc />
     protected override string GetTableQueryArrangedByInsertionTimeFieldAsc() =>
