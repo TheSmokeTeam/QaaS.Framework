@@ -24,6 +24,16 @@ public record TemporalTransactorConfig : ITransactorConfig, IValidatableObject
     [Required, Description("Registered activity name.")]
     public string? ActivityName { get; set; }
 
+    /// <summary>Gets or sets the exact name of the source supplying one shared second argument.</summary>
+    /// <remarks>Runner reads the source once per action and excludes it from primary inputs.
+    /// Omit this setting for activities that take only the input body.</remarks>
+    [
+        MinLength(1),
+        RegularExpression(@"^[\s\S]*\S[\s\S]*$"),
+        Description("Name of a source yielding one configuration item. Each activity receives (input, configuration).")
+    ]
+    public string? ConfigurationDataSource { get; set; }
+
     /// <summary>Gets or sets the maximum time from scheduling until the activity reaches a final outcome.</summary>
     /// <remarks>Temporal enforces this budget across queueing and retries. Runner applies its own local wait timeout.</remarks>
     [
