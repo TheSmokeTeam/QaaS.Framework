@@ -14,6 +14,21 @@ public record RabbitMqSenderConfig : BaseRabbitMqConfig, ISenderConfig
     ]
     public bool PublisherConfirms { get; set; }
 
+    /// <summary>
+    /// Upper bound on channels used by concurrent sends on this publisher's connection.
+    /// Each send holds one channel until its publish and optional confirmation complete.
+    /// </summary>
+    [
+        Range(1, ushort.MaxValue),
+        DefaultValue(1),
+        Description(
+            "Maximum channels on this publisher connection. The default serializes publishes on one channel. "
+                + "Extra channels open on demand up to the negotiated limit. Use with parallel senders when "
+                + "cross-channel ordering is unnecessary. PublisherConfirms applies to every channel."
+        )
+    ]
+    public int PublisherChannelCount { get; set; } = 1;
+
     [
         DefaultValue(null),
         MinLength(1),

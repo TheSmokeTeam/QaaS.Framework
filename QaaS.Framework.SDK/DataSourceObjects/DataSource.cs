@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using QaaS.Framework.SDK.Hooks.Generator;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.SDK.Session.SessionDataObjects;
@@ -87,7 +88,11 @@ public record DataSource
     /// If data is generated not lazily, save it after first data source so future data sources
     /// don't generate it again from scratch
     /// </summary>
-    private IList<Data<object>>? _generatedData = null;
+    private IList<Data<object>>? _generatedData;
+
+    // Lock by source identity. An instance lock field would participate in
+    // record equality, and equal copies can have independent first reads.
+    private static readonly ConditionalWeakTable<DataSource, Lock> GenerationLocks = new();
 
     /// <summary>
     /// Retrieves this data source's data according to the data source's values
@@ -97,11 +102,28 @@ public record DataSource
     /// <returns> The retrieved data from this data source </returns>
     public IEnumerable<Data<object>> Retrieve(IImmutableList<SessionData>? ranSessionsDataList = null)
     {
-        // If data source is not configured as lazy and the data was already generated once before,
-        // return the already generated data
-        if (!Lazy && _generatedData != null) return _generatedData;
-        
-        ranSessionsDataList ??= Array.Empty<SessionData>().ToImmutableList();
+        if (Lazy)
+            return Generate(ranSessionsDataList);
+
+        if (Volatile.Read(ref _generatedData) is { } cached)
+            return cached;
+
+        lock (GenerationLocks.GetOrCreateValue(this))
+        {
+            if (_generatedData != null)
+                return _generatedData;
+
+            // Publish only a complete result. A later reader can retry if generation,
+            // conversion or enumeration throws.
+            var items = Generate(ranSessionsDataList).ToList();
+            Volatile.Write(ref _generatedData, items);
+            return items;
+        }
+    }
+
+    private IEnumerable<Data<object>> Generate(IImmutableList<SessionData>? ranSessionsDataList)
+    {
+        ranSessionsDataList ??= ImmutableList<SessionData>.Empty;
         var generatedData =
             Generator.Generate(ranSessionsDataList, DataSourceList) ??
             throw new ArgumentNullException(Generator.GetType().Name, 
@@ -142,11 +164,7 @@ public record DataSource
                 };
             });
         }
-        
-        // If data source is configured as lazy return the new generated data on every `Retrieve` call
-        if (Lazy) return generatedData;
 
-        _generatedData = generatedData.ToList();
-        return _generatedData;
+        return generatedData;
     }
 }

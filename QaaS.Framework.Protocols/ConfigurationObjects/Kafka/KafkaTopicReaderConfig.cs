@@ -11,7 +11,7 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Kafka;
     PropertyComparisonOperator.LessThanOrEqual,
     ErrorMessage = $"{nameof(HeartbeatIntervalMs)} must be less than or equal to {nameof(SessionTimeOutMs)}."
 )]
-public record KafkaTopicReaderConfig : BaseKafkaTopicProtocolConfig, IReaderConfig
+public record KafkaTopicReaderConfig : BaseKafkaTopicProtocolConfig, IReaderConfig, IValidatableObject
 {
     [
         Description(
@@ -29,6 +29,39 @@ public record KafkaTopicReaderConfig : BaseKafkaTopicProtocolConfig, IReaderConf
         Range(1, int.MaxValue)
     ]
     public int CommitBatchSize { get; set; } = 1000;
+
+    /// <summary>
+    /// Read one partition without group assignment. The group id still identifies
+    /// stored offsets. Only one reader may own this group and partition pair.
+    /// </summary>
+    [Range(0, int.MaxValue), DefaultValue(null),
+     Description("Read just this partition without group balancing. Leave unset to subscribe to the topic. " +
+                 "Use a separate group id or partition for each independent reader. In Batched mode, " +
+                 "retry the same offset up to twice if a request expires in the local queue or the coordinator " +
+                 "is loading, unavailable or has changed.")]
+    public int? AssignedPartition { get; set; }
+
+    /// <summary>Initial delay for retriable Kafka protocol requests on this consumer.</summary>
+    [
+        Range(1, 300_000),
+        DefaultValue(null),
+        Description(
+            "Initial client retry backoff in milliseconds for Kafka protocol requests. " +
+            "Longer delays may cover a coordinator change but also delay failures. Leave unset for the client default."
+        )
+    ]
+    public int? RetryBackoffMs { get; set; }
+
+    /// <summary>Maximum delay between native client retries, not a total request deadline.</summary>
+    [
+        Range(1, 300_000),
+        DefaultValue(null),
+        Description(
+            "Maximum client retry backoff in milliseconds. Leave unset for the client default. " +
+            "Allow time for all retries within the reader's poll interval."
+        )
+    ]
+    public int? RetryBackoffMaxMs { get; set; }
 
     [Required, Description("Name of the topic to read messages from")]
     public string? TopicName { get; set; }
@@ -120,4 +153,16 @@ public record KafkaTopicReaderConfig : BaseKafkaTopicProtocolConfig, IReaderConf
     )]
     [DefaultValue(1_000_000)]
     public int MessageMaxBytes { get; set; } = 1_000_000;
+
+    /// <summary>Checks the retry window when both client settings are specified.</summary>
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        RetryBackoffMs > RetryBackoffMaxMs
+            ?
+            [
+                new(
+                    $"{nameof(RetryBackoffMs)} must be less than or equal to {nameof(RetryBackoffMaxMs)}.",
+                    [nameof(RetryBackoffMs), nameof(RetryBackoffMaxMs)]
+                ),
+            ]
+            : [];
 }

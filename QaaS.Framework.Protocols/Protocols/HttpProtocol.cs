@@ -15,6 +15,9 @@ public class HttpProtocol : ITransactor, IDisposable
     private readonly ILogger _logger;
     private readonly HttpClient _httpClient;
     private readonly HttpTransactorConfig _transactorConfiguration;
+    private readonly string _initialRoute;
+    private volatile string? _configuredAddress;
+    private volatile Uri? _configuredUri;
     private bool _disposed;
     public HttpMethods Method;
 
@@ -23,6 +26,7 @@ public class HttpProtocol : ITransactor, IDisposable
         _logger = logger;
         Method = configuration.Method;
         _transactorConfiguration = configuration;
+        _initialRoute = configuration.Route;
         var baseAddress = new UriBuilder(configuration.BaseAddress!);
         if (configuration.Port is { } port)
             baseAddress.Port = port;
@@ -79,28 +83,45 @@ public class HttpProtocol : ITransactor, IDisposable
         );
     }
 
-    public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend)
+    private (Data<byte[]> Request, string Uri) Prepare(Data<object> dataToSend)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var requestUri = HttpRequestUriResolver.JoinRoute(
-            _httpClient.BaseAddress!,
-            _transactorConfiguration.Route
-        );
-        var totalAttempts = Math.Max(1, _transactorConfiguration.Retries);
-        _logger.LogDebug(
-            "Preparing HTTP {HttpMethod} with configured fallback {RequestUri}. Configured retries: {RetryCount}. Effective attempts: {AttemptCount}. Payload bytes: {PayloadLength}.",
-            Method,
-            requestUri,
-            _transactorConfiguration.Retries,
-            totalAttempts,
-            dataToSend.CastObjectData<byte[]>().Body?.Length ?? 0
-        );
-        var result = InvokeHttpRequest(dataToSend.CastObjectData<byte[]>(), requestUri);
-        return new Tuple<DetailedData<object>, DetailedData<object>?>(
-            dataToSend.CloneDetailed(result.Key),
-            result.Value?.CastToObjectDetailedData()
-        );
+        var requestUri = GetConfiguredAddress();
+        var request = dataToSend.CastObjectData<byte[]>();
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug(
+                "Preparing HTTP {HttpMethod} with configured fallback {RequestUri}. Configured retries: {RetryCount}. Effective attempts: {AttemptCount}. Payload bytes: {PayloadLength}.",
+                Method,
+                requestUri,
+                _transactorConfiguration.Retries,
+                Math.Max(1, _transactorConfiguration.Retries),
+                request.Body?.Length ?? 0
+            );
+        return (request, requestUri);
+    }
+
+    // Keep validation at request time. The public configuration can be updated
+    // between calls, so cache only the original route and never per-item values.
+    private string GetConfiguredAddress()
+    {
+        var route = _transactorConfiguration.Route;
+        if (route == _initialRoute && _configuredAddress is { } address)
+            return address;
+
+        var result = HttpRequestUriResolver.JoinRoute(_httpClient.BaseAddress!, route);
+        if (route == _initialRoute)
+            _configuredAddress = result;
+        return result;
+    }
+
+    private Uri GetRequestUri(string fallback, Http? metadata)
+    {
+        if (metadata?.Uri != null || metadata?.Route != null || metadata?.PathParameters != null
+            || metadata?.QueryParameters != null || fallback != _configuredAddress)
+            return HttpRequestUriResolver.Resolve(_httpClient.BaseAddress!, fallback, metadata);
+
+        return _configuredUri ??= HttpRequestUriResolver.Resolve(_httpClient.BaseAddress!, fallback, null);
     }
 
     public SerializationType? GetInputCommunicationSerializationType() => null;
@@ -116,136 +137,134 @@ public class HttpProtocol : ITransactor, IDisposable
         _disposed = true;
     }
 
-    /// <summary>
-    /// Sends the request with retry semantics and captures a null response on final transport failure
-    /// so callers can handle "no response" as data instead of an unhandled null dereference.
-    /// </summary>
-    private KeyValuePair<DateTime, DetailedData<byte[]>?> InvokeHttpRequest(
-        Data<byte[]> data,
-        string requestUri
-    )
+    /// <inheritdoc />
+    public Tuple<DetailedData<object>, DetailedData<object>?> Transact(Data<object> dataToSend)
     {
-        var requestUtcTime = DateTime.UtcNow;
-        var totalAttempts = Math.Max(1, _transactorConfiguration.Retries);
-
-        for (var attempt = 1; attempt <= totalAttempts; attempt++)
+        var (data, uri) = Prepare(dataToSend);
+        var started = DateTime.UtcNow;
+        var attempts = Math.Max(1, _transactorConfiguration.Retries);
+        for (var attempt = 1; ; attempt++)
         {
-            // HttpRequestMessage is single-use, so each retry must create a fresh request instance.
-            using var requestData = CreateRequest(data, requestUri);
-            _logger.LogDebug(
-                "Sending HTTP {HttpMethod} request to {RequestUri} on attempt {Attempt}/{TotalAttempts}.",
-                requestData.Method,
-                requestData.RequestUri,
-                attempt,
-                totalAttempts
-            );
+            using var request = CreateRequest(data, uri);
+            LogAttempt(request, attempt, attempts);
             try
             {
-                using var responseData = _httpClient.Send(requestData);
-                var responseUtcTime = DateTime.UtcNow;
-                _logger.LogInformation(
-                    "HTTP {HttpMethod} request to {RequestUri} completed with status {StatusCode}.",
-                    requestData.Method,
-                    requestData.RequestUri,
-                    (int)responseData.StatusCode
-                );
-
-                return new KeyValuePair<DateTime, DetailedData<byte[]>?>(
-                    requestUtcTime,
-                    new DetailedData<byte[]>
-                    {
-                        Body = responseData
-                            .Content.ReadAsByteArrayAsync()
-                            .ConfigureAwait(false)
-                            .GetAwaiter()
-                            .GetResult(),
-                        MetaData = new MetaData
-                        {
-                            Http = new Http
-                            {
-                                Uri =
-                                    responseData.RequestMessage?.RequestUri
-                                    ?? requestData.RequestUri,
-                                Method =
-                                    responseData.RequestMessage?.Method.Method
-                                    ?? requestData.Method.Method,
-                                StatusCode = (int?)responseData.StatusCode,
-                                ReasonPhrase = responseData.ReasonPhrase,
-                                Version = responseData.Version.ToString(),
-                                Headers = responseData.Content.Headers.ToDictionary(
-                                    header => header.Key,
-                                    header => string.Join(",", header.Value)
-                                ),
-                                ResponseHeaders = responseData.Headers.ToDictionary(
-                                    header => header.Key,
-                                    header => string.Join(",", header.Value)
-                                ),
-                                TrailingHeaders = responseData.TrailingHeaders.ToDictionary(
-                                    header => header.Key,
-                                    header => string.Join(",", header.Value)
-                                ),
-                            },
-                        },
-                        Timestamp = responseUtcTime,
-                    }
-                );
+                // Send buffers the whole body before it returns. Keep the synchronous
+                // contract and only read the already buffered content here.
+                using var response = _httpClient.Send(request);
+                var received = LogResponse(request, response);
+                var bytes = response.Content.ReadAsByteArrayAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+                return new(dataToSend.CloneDetailed(started), Capture(request, response, bytes, received));
             }
-            catch (TaskCanceledException transactException) when (attempt < totalAttempts)
+            catch (Exception error) when (error is TaskCanceledException or HttpRequestException)
             {
-                _logger.LogWarning(
-                    transactException,
-                    "HTTP {HttpMethod} request to {RequestUri} timed out on attempt {Attempt}/{TotalAttempts}. Retrying after {RetryDelayMs} ms.",
-                    requestData.Method,
-                    requestData.RequestUri,
-                    attempt,
-                    totalAttempts,
-                    _transactorConfiguration.MessageSendRetriesIntervalMs
-                );
-            }
-            catch (HttpRequestException transactException) when (attempt < totalAttempts)
-            {
-                _logger.LogWarning(
-                    transactException,
-                    "HTTP {HttpMethod} request to {RequestUri} failed on attempt {Attempt}/{TotalAttempts}. Retrying after {RetryDelayMs} ms.",
-                    requestData.Method,
-                    requestData.RequestUri,
-                    attempt,
-                    totalAttempts,
-                    _transactorConfiguration.MessageSendRetriesIntervalMs
-                );
-            }
-            catch (TaskCanceledException transactException)
-            {
-                _logger.LogWarning(
-                    transactException,
-                    "HTTP {HttpMethod} request to {RequestUri} timed out on the final attempt.",
-                    requestData.Method,
-                    requestData.RequestUri
-                );
-                return new KeyValuePair<DateTime, DetailedData<byte[]>?>(requestUtcTime, null);
-            }
-            catch (HttpRequestException transactException)
-            {
-                _logger.LogWarning(
-                    transactException,
-                    "HTTP {HttpMethod} request to {RequestUri} failed on the final attempt.",
-                    requestData.Method,
-                    requestData.RequestUri
-                );
-                return new KeyValuePair<DateTime, DetailedData<byte[]>?>(requestUtcTime, null);
+                if (!ShouldRetry(error, request, attempt, attempts))
+                    return new(dataToSend.CloneDetailed(started), null);
             }
 
-            Thread.Sleep(
-                TimeSpan.FromMilliseconds(_transactorConfiguration.MessageSendRetriesIntervalMs)
-            );
+            Thread.Sleep(TimeSpan.FromMilliseconds(_transactorConfiguration.MessageSendRetriesIntervalMs));
+        }
+    }
+
+    /// <summary>Send one buffered request without occupying a worker during I/O or retry delays.</summary>
+    /// <param name="dataToSend">A byte array and optional request overrides.</param>
+    /// <returns>The timestamped request and response, or a null response after the last transport failure.</returns>
+    /// <remarks>HTTP status codes are responses. Only a timeout or transport failure is retried.</remarks>
+    /// <qaas-docs group="Framework APIs" subgroup="Protocols" />
+    public async Task<Tuple<DetailedData<object>, DetailedData<object>?>> TransactAsync(Data<object> dataToSend)
+    {
+        var (data, uri) = Prepare(dataToSend);
+        var started = DateTime.UtcNow;
+        var attempts = Math.Max(1, _transactorConfiguration.Retries);
+        for (var attempt = 1; ; attempt++)
+        {
+            using var request = CreateRequest(data, uri);
+            LogAttempt(request, attempt, attempts);
+            try
+            {
+                using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+                var received = LogResponse(request, response);
+                var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                return new(dataToSend.CloneDetailed(started), Capture(request, response, bytes, received));
+            }
+            catch (Exception error) when (error is TaskCanceledException or HttpRequestException)
+            {
+                if (!ShouldRetry(error, request, attempt, attempts))
+                    return new(dataToSend.CloneDetailed(started), null);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(_transactorConfiguration.MessageSendRetriesIntervalMs))
+                .ConfigureAwait(false);
+        }
+    }
+
+    private void LogAttempt(HttpRequestMessage request, int attempt, int attempts)
+    {
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug(
+                "Sending HTTP {HttpMethod} request to {RequestUri} on attempt {Attempt}/{TotalAttempts}.",
+                request.Method, request.RequestUri, attempt, attempts);
+    }
+
+    private DateTime LogResponse(HttpRequestMessage request, HttpResponseMessage response)
+    {
+        var received = DateTime.UtcNow;
+        if (_logger.IsEnabled(LogLevel.Information))
+            _logger.LogInformation(
+                "HTTP {HttpMethod} request to {RequestUri} completed with status {StatusCode}.",
+                request.Method, request.RequestUri, (int)response.StatusCode);
+        return received;
+    }
+
+    private bool ShouldRetry(Exception error, HttpRequestMessage request, int attempt, int attempts)
+    {
+        if (attempt == attempts)
+        {
+            _logger.LogWarning(error,
+                error is TaskCanceledException
+                    ? "HTTP {HttpMethod} request to {RequestUri} timed out on the final attempt."
+                    : "HTTP {HttpMethod} request to {RequestUri} failed on the final attempt.",
+                request.Method, request.RequestUri);
+            return false;
         }
 
-        _logger.LogWarning(
-            "HTTP {HttpMethod} request to {RequestUri} exhausted all retries without capturing a response.",
-            Method,
-            requestUri
-        );
-        return new KeyValuePair<DateTime, DetailedData<byte[]>?>(requestUtcTime, null);
+        _logger.LogWarning(error,
+            error is TaskCanceledException
+                ? "HTTP {HttpMethod} request to {RequestUri} timed out on attempt {Attempt}/{TotalAttempts}. Retrying after {RetryDelayMs} ms."
+                : "HTTP {HttpMethod} request to {RequestUri} failed on attempt {Attempt}/{TotalAttempts}. Retrying after {RetryDelayMs} ms.",
+            request.Method, request.RequestUri, attempt, attempts, _transactorConfiguration.MessageSendRetriesIntervalMs);
+        return true;
+    }
+
+    private static DetailedData<object> Capture(HttpRequestMessage request, HttpResponseMessage response,
+        byte[] bytes, DateTime received) => new()
+    {
+        Body = bytes,
+        MetaData = new MetaData
+        {
+            Http = new Http
+            {
+                Uri = response.RequestMessage?.RequestUri ?? request.RequestUri,
+                Method = response.RequestMessage?.Method.Method ?? request.Method.Method,
+                StatusCode = (int?)response.StatusCode,
+                ReasonPhrase = response.ReasonPhrase,
+                Version = response.Version.ToString(),
+                Headers = CaptureHeaders(response.Content.Headers),
+                ResponseHeaders = CaptureHeaders(response.Headers),
+                TrailingHeaders = CaptureHeaders(response.TrailingHeaders),
+            },
+        },
+        Timestamp = received,
+    };
+
+    private static Dictionary<string, string> CaptureHeaders(HttpHeaders headers)
+    {
+        // Only use the raw count for capacity. Enumerate the parsed values to preserve
+        // the existing header formatting, ordering and comma joining behavior.
+        var result = new Dictionary<string, string>(headers.NonValidated.Count);
+        foreach (var (name, values) in headers)
+            result.Add(name, string.Join(",", values));
+        return result;
     }
 
     /// <summary>
@@ -255,11 +274,7 @@ public class HttpProtocol : ITransactor, IDisposable
     {
         var requestData = new HttpRequestMessage(
             data.MetaData?.Http?.Method is { } method ? new HttpMethod(method) : GetHttpMethod(),
-            HttpRequestUriResolver.Resolve(
-                _httpClient.BaseAddress!,
-                requestUri,
-                data.MetaData?.Http
-            )
+            GetRequestUri(requestUri, data.MetaData?.Http)
         )
         {
             Content = new ByteArrayContent(data.Body ?? []),

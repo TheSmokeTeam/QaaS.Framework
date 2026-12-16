@@ -19,8 +19,11 @@ public class Yaml: IDeserializer
         }
 
         using var stream = new MemoryStream(data);
-        return deserializeType != null 
-            ? _deserializer.Deserialize(new StreamReader(stream), deserializeType) 
-            : _deserializer.Deserialize(new StreamReader(stream));
+        // A small scalar does not need full-sized byte and character buffers.
+        // Keep StreamReader's BOM detection and incremental UTF-8 decoding.
+        using var reader = new StreamReader(stream, bufferSize: Math.Clamp(data.Length, 128, 1024));
+        return deserializeType != null
+            ? _deserializer.Deserialize(reader, deserializeType)
+            : _deserializer.Deserialize(reader);
     }
 }

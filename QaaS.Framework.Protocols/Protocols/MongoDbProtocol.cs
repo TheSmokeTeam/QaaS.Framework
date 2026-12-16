@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -29,19 +28,10 @@ public class MongoDbProtocol(MongoDbCollectionSenderConfig configuration, ILogge
     public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend)
     {
         var dataToSend = chunkDataToSend.ToList();
-        if (!dataToSend.Any())
+        if (dataToSend.Count == 0)
             return [];
         var chunkInsertionTime = DateTime.UtcNow;
-        // create the documents to send in one time
-        var bsonDocuments = dataToSend.Select(message =>
-        {
-            if (configuration.UseBsonDocumentDirectly && message.Body is BsonDocument document)
-                return (BsonDocument)document.DeepClone();
-            var json = JsonSerializer.Serialize(message.Body);
-            var bsonDocument = BsonDocument.Parse(json);
-
-            return bsonDocument;
-        });
+        var bsonDocuments = Documents(dataToSend);
 
         try
         {
@@ -65,10 +55,23 @@ public class MongoDbProtocol(MongoDbCollectionSenderConfig configuration, ILogge
             throw;
         }
 
-        logger.LogDebug("Finished sending chunk");
+        if (logger.IsEnabled(LogLevel.Debug))
+            logger.LogDebug("Finished sending chunk");
         return dataToSend
             .Select(message => message.CloneDetailed(chunkInsertionTime))
             .ToImmutableList();
+    }
+
+    private IEnumerable<BsonDocument> Documents(IEnumerable<Data<object>> messages)
+    {
+        using var writer = new MongoDbDocumentWriter();
+        foreach (var message in messages)
+        {
+            if (configuration.UseBsonDocumentDirectly && message.Body is BsonDocument document)
+                yield return (BsonDocument)document.DeepClone();
+            else
+                yield return writer.Serialize(message.Body);
+        }
     }
 
     public void Connect()

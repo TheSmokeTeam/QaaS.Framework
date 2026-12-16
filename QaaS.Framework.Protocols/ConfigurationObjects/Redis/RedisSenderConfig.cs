@@ -14,6 +14,17 @@ public record RedisSenderConfig : BaseRedisConfig, ISenderConfig
     ]
     public bool UseTransactions { get; set; } = true;
 
+    /// <summary>Combines eligible writes to the same key into one command per chunk.</summary>
+    [
+        Description(
+            "Combine same-key list, set, hash, sorted set or geo writes within each chunk. "
+                + "Requires When.Always and no command flags. Defaults to separate commands. "
+                + "Combining changes command boundaries, partial failure behavior and keyspace notifications."
+        ),
+        DefaultValue(false)
+    ]
+    public bool CombineSameKeyWrites { get; set; }
+
     [
         Required,
         Description(

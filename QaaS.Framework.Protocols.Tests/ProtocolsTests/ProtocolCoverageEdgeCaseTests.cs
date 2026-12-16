@@ -851,7 +851,7 @@ public class ProtocolCoverageEdgeCaseTests
         Assert.Throws<InvalidOperationException>(() => senderProtocol.SendChunk([]).ToList());
 
         var addToTransaction = typeof(QaaS.Framework.Protocols.Protocols.RedisProtocol).GetMethod(
-            "AddToRedisTransactionByRedisType",
+            "QueueCommand",
             BindingFlags.Instance | BindingFlags.NonPublic
         )!;
         var transaction = new Mock<ITransaction>().Object;
@@ -866,7 +866,7 @@ public class ProtocolCoverageEdgeCaseTests
                 protocol,
                 [
                     transaction,
-                    new Data<byte[]>
+                    new Data<object>
                     {
                         Body = Encoding.UTF8.GetBytes("value"),
                         MetaData = metaData,
@@ -904,7 +904,7 @@ public class ProtocolCoverageEdgeCaseTests
                 invalidProtocol,
                 [
                     transaction,
-                    new Data<byte[]>
+                    new Data<object>
                     {
                         Body = Encoding.UTF8.GetBytes("value"),
                         MetaData = new MetaData
