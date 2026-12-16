@@ -7,10 +7,22 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 internal static class PacketRemoteCommands
 {
     /// <summary>Builds the command that replays a pcap file through tcpreplay.</summary>
-    public static string BuildReplayCommand(PacketSenderConfig configuration, string pcapPath) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
+    public static string BuildReplayCommand(
+        PacketSenderConfig configuration,
+        string pcapPath,
+        bool pauseBeforeReplay = false)
+    {
+        var replayCommand = configuration.OperatingSystem == PacketOperatingSystem.Windows
             ? $"& {QuotePowerShell(configuration.TcpreplayPath)} {BuildReplayArguments(configuration, pcapPath, QuotePowerShell)}"
             : $"{QuoteBash(configuration.TcpreplayPath)} {BuildReplayArguments(configuration, pcapPath, QuoteBash)}";
+
+        if (!pauseBeforeReplay || configuration.BurstPauseMs == 0)
+            return replayCommand;
+
+        return configuration.OperatingSystem == PacketOperatingSystem.Windows
+            ? $"Start-Sleep -Milliseconds {configuration.BurstPauseMs.ToString(CultureInfo.InvariantCulture)}; {replayCommand}"
+            : $"sleep {(configuration.BurstPauseMs / 1000d).ToString("0.###", CultureInfo.InvariantCulture)}; {replayCommand}";
+    }
 
     /// <summary>Builds the command that creates the remote temporary directory.</summary>
     public static string BuildEnsureDirectoryCommand(PacketBenchConfig configuration) =>

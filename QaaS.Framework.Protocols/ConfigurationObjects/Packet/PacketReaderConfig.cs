@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
-using QaaS.Framework.Configurations.CustomValidationAttributes;
 
 namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
@@ -8,7 +7,7 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// Packet capture configuration for a remote bench.
 /// </summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public record PacketReaderConfig : PacketBenchConfig, IReaderConfig
+public record PacketReaderConfig : PacketBenchConfig, IReaderConfig, IValidatableObject
 {
     /// <summary>Network interface on the remote bench used by dumpcap.</summary>
     [Required, Description("Network interface on the remote bench used by dumpcap")]
@@ -19,12 +18,21 @@ public record PacketReaderConfig : PacketBenchConfig, IReaderConfig
     public string? BpfFilter { get; init; }
 
     /// <summary>Stops capture after this many packets.</summary>
-    [RequiredIfAny(nameof(CaptureDurationSeconds), [null]),
-     Range(1, int.MaxValue), Description("Stop after this many captured packets")]
+    [Range(1, int.MaxValue), Description("Stop after this many captured packets")]
     public int? CapturePacketCount { get; init; }
 
     /// <summary>Stops capture after this many seconds.</summary>
-    [RequiredIfAny(nameof(CapturePacketCount), [null]),
-     Range(1, int.MaxValue), Description("Stop after this many seconds")]
+    [Range(1, int.MaxValue), Description("Stop after this many seconds")]
     public int? CaptureDurationSeconds { get; init; }
+
+    /// <inheritdoc />
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (CapturePacketCount is null && CaptureDurationSeconds is null)
+        {
+            yield return new ValidationResult(
+                "Configure CapturePacketCount, CaptureDurationSeconds, or both.",
+                [nameof(CapturePacketCount), nameof(CaptureDurationSeconds)]);
+        }
+    }
 }
