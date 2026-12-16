@@ -34,3 +34,15 @@ chunk variants. `TransactorFactory` selects HTTP, gRPC or Temporal from the conc
 ## Tests
 
 `QaaS.Framework.Protocols.Tests` covers factory selection, lifecycle, and protocol round trips. Its [Temporal fixture](../QaaS.Framework.Protocols.Tests/ProtocolsTests/TemporalProtocolTests.cs) covers argument and result types, correlation, signing configuration, and local and remote failures.
+
+### Temporal S3 integration check
+
+Use disposable local services. The explicit test creates a unique bucket per case and leaves objects available for inspection until the emulator stops. In separate terminals run the following commands from the Framework root.
+
+```sh
+temporal server start-dev --ip 127.0.0.1 --port 17233 --headless --dynamic-config-value activity.enableStandalone=true
+moto_server -H 127.0.0.1 -p 15020
+dotnet test QaaS.Framework.Protocols.Tests --filter FullyQualifiedName~LargeArgumentsRoundTrip
+```
+
+The worker combines the two JSON values in order. With two 3 MiB values, expect three S3 objects including the result. With a small first argument, expect two. Each case compares the full result. Stop both local services after the check.

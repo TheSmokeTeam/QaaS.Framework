@@ -20,7 +20,7 @@ using Temporalio.Extensions.Aws.S3Driver.AwsSdk;
 
 namespace QaaS.Framework.Protocols.Protocols;
 
-/// <summary>Starts a standalone Temporal activity with one argument and waits on its accepted execution.</summary>
+/// <summary>Starts a standalone Temporal activity with one or two arguments and waits on its accepted execution.</summary>
 /// <remarks>One Runner transaction action shares this client across its invocations. Each start receives a new
 /// activity ID. A local wait expiry leaves accepted remote work under Temporal's schedule-to-close timeout.</remarks>
 public sealed class TemporalProtocol : ITransactor, IDisposable
@@ -190,7 +190,7 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
     /// <summary>Uses typed JSON to preserve the decoded result in reports and saved sessions.</summary>
     public SerializationType? GetOutputCommunicationSerializationType() => SerializationType.Json;
 
-    /// <summary>Passes the input body as one activity argument, including array or null bodies.</summary>
+    /// <summary>Passes a <see cref="TemporalActivityArguments"/> pair as two arguments. Other bodies, including arrays and null, supply one argument.</summary>
     /// <param name="dataToSend">Original request body and metadata selected by Runner.</param>
     /// <returns>The timestamped request and decoded response with their shared Temporal execution identity.</returns>
     /// <exception cref="TimeoutException">The local acknowledgement or result wait expired or was interrupted.</exception>
@@ -233,9 +233,18 @@ public sealed class TemporalProtocol : ITransactor, IDisposable
                     id,
                     _queue
                 );
+            IReadOnlyCollection<object?> arguments;
+            if (input.Body is TemporalActivityArguments pair)
+            {
+                arguments = [pair.Input, pair.Configuration];
+                input = input with { Body = pair.Input };
+            }
+            else
+                arguments = [input.Body];
+
             var start = _client.StartActivityAsync(
                 _activity,
-                [input.Body],
+                arguments,
                 new(id, _queue)
                 {
                     ScheduleToCloseTimeout = _remoteTimeout,
