@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using Microsoft.Extensions.Logging.Abstractions;
+using QaaS.Framework.Configurations;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 using QaaS.Framework.Protocols.Protocols.Factories;
 using QaaS.Framework.Protocols.Protocols.Packet;
@@ -129,7 +130,7 @@ public class PacketProtocolSelectionTests
             TransmitInterface = "eth0"
         };
         var errors = new List<ValidationResult>();
-        Assert.That(Validator.TryValidateObject(config, new ValidationContext(config), errors, true), Is.False);
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.False);
         Assert.That(errors.SelectMany(error => error.MemberNames),
             Is.EquivalentTo(new[] { nameof(config.ReplayRatePacketsPerSecond) }));
         Assert.That(typeof(PacketSenderConfig).GetProperty(nameof(config.ReplayRatePacketsPerSecond))!
@@ -138,11 +139,45 @@ public class PacketProtocolSelectionTests
             Assert.That(typeof(PacketSenderConfig).GetProperty(name)!.IsDefined(typeof(RequiredAttribute), true), Is.False);
     }
 
-    [Test]
-    public void Sender_ExposesValidatedReplayLimitsAndHostKey()
+    [TestCase("password", null, null, true)]
+    [TestCase(null, "key", "passphrase", true)]
+    [TestCase("password", null, "passphrase", false)]
+    [TestCase(" ", null, null, false)]
+    [TestCase(null, " ", null, false)]
+    public void Reader_ValidatesAuthenticationWithAttributes(string? password, string? key, string? passphrase, bool valid)
     {
-        foreach (var name in new[] { "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs", "HostKeySha256" })
-            Assert.That(typeof(PacketSenderConfig).GetProperty(name), Is.Not.Null, name);
+        var config = new PacketReaderConfig
+        {
+            Host = "bench",
+            HostKeySha256 = "SHA256:" + new string('a', 43),
+            Username = "qaas",
+            CaptureInterface = "eth0",
+            CaptureDurationSeconds = 1,
+            Password = password,
+            PrivateKeyPath = key,
+            PrivateKeyPassphrase = passphrase
+        };
+
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
+    }
+
+    [TestCase("dumpcap", "", true)]
+    [TestCase(" ", "tcpreplay", false)]
+    public void Reader_OnlyRequiresTheCaptureTool(string captureTool, string replayTool, bool valid)
+    {
+        var config = new PacketReaderConfig
+        {
+            Host = "bench",
+            HostKeySha256 = "SHA256:" + new string('a', 43),
+            Username = "qaas",
+            Password = "password",
+            CaptureInterface = "eth0",
+            CapturePacketCount = 1,
+            DumpcapPath = captureTool,
+            TcpreplayPath = replayTool
+        };
+
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
     }
 
     [Test]
@@ -157,11 +192,7 @@ public class PacketProtocolSelectionTests
         };
         var errors = new List<ValidationResult>();
 
-        var valid = Validator.TryValidateObject(
-            configuration,
-            new ValidationContext(configuration),
-            errors,
-            validateAllProperties: true);
+        var valid = ValidationUtils.TryValidateObjectRecursive(configuration, errors);
 
         Assert.That(valid, Is.False);
         Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("CapturePacketCount"));
@@ -196,7 +227,7 @@ public class PacketProtocolSelectionTests
             TransmitInterface = "nic"
         };
         var errors = new List<ValidationResult>();
-        Assert.That(Validator.TryValidateObject(config, new ValidationContext(config), errors, true), Is.False);
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.False);
         Assert.That(errors.SelectMany(e => e.MemberNames), Is.EquivalentTo(new[]
             { "HostKeySha256", "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs" }));
     }

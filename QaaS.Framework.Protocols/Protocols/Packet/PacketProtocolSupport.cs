@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -11,7 +10,6 @@ internal static class PacketProtocolSupport
 {
     internal static SshClient Connect(PacketBenchConfig config)
     {
-        Validator.ValidateObject(config, new ValidationContext(config), true);
         var auth = new List<AuthenticationMethod>();
         if (!string.IsNullOrWhiteSpace(config.Password))
             auth.Add(new PasswordAuthenticationMethod(config.Username, config.Password));

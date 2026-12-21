@@ -7,6 +7,7 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 /// <summary>One SSH channel, owned by one tool invocation.</summary>
 internal sealed class PacketCommand : IDisposable
 {
+    private readonly SshClient _client;
     private readonly SshCommand _command;
     private readonly IAsyncResult _execution;
     private readonly ILogger _logger;
@@ -16,6 +17,7 @@ internal sealed class PacketCommand : IDisposable
 
     internal PacketCommand(SshClient client, string script, ILogger logger)
     {
+        _client = client;
         _logger = logger;
         _command = client.CreateCommand(script);
         try
@@ -28,6 +30,27 @@ internal sealed class PacketCommand : IDisposable
             _command.Dispose();
             throw;
         }
+    }
+
+    internal void Upload(Stream pcap, TimeSpan timeout, CancellationToken token)
+    {
+        void Write()
+        {
+            pcap.Position = 0;
+            pcap.CopyTo(Input);
+            Input.Flush();
+            AwaitOutput(1, timeout, token);
+        }
+
+        void Interrupt()
+        {
+            try { _client.Disconnect(); }
+            catch (Exception error) { _logger.LogWarning(error, "Failed to interrupt the packet upload."); }
+        }
+
+        Stage(Write, Interrupt, timeout, token);
+        if (Output.ReadByte() != 'P' || !Active)
+            throw new IOException("tcpreplay staging failed before dispatch.");
     }
 
     // SSH.NET bounds each write separately. Bound the whole transfer, including a blocked write,

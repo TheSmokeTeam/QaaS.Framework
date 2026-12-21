@@ -19,6 +19,7 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     private TimeSpan? _lastBurstEnd;
     private long _sent;
     private bool _durationReached;
+    private TimeSpan SetupTimeout => TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
     private TimeSpan Remaining => configuration.ReplayDurationSeconds is { } seconds
         ? TimeSpan.FromSeconds(seconds) - _replay.Elapsed : TimeSpan.MaxValue;
 
@@ -58,72 +59,72 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
             chunkDataToSend = chunkDataToSend.Take((int)(max - _sent));
         var data = chunkDataToSend.ToList();
         if (data.Count == 0) return [];
-        if (_lastBurstEnd.HasValue && configuration.BurstPauseMs > 0)
-        {
-            var pause = TimeSpan.FromMilliseconds(configuration.BurstPauseMs) - (_replay.Elapsed - _lastBurstEnd.Value);
-            var available = Remaining;
-            if (available <= pause)
-            {
-                _durationReached = true;
-                return [];
-            }
-            if (pause > TimeSpan.Zero && cancellationToken.WaitHandle.WaitOne((int)Math.Ceiling(pause.TotalMilliseconds)))
-                cancellationToken.ThrowIfCancellationRequested();
-        }
+        WaitForNextBurst(cancellationToken);
         if (ReplayComplete) return [];
 
         using var pcap = new MemoryStream();
         PacketPcapCodec.Write(pcap, data);
-        var setupTimeout = TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
-        using var command = new PacketCommand(client, PacketProtocolSupport.ReplayCommand(configuration, pcap.Length), logger);
-        var stageBudget = _replay.IsRunning && Remaining < setupTimeout ? Remaining : setupTimeout;
+        var script = PacketProtocolSupport.ReplayCommand(configuration, pcap.Length);
+        using var command = new PacketCommand(client, script, logger);
+        var timeout = _replay.IsRunning && Remaining < SetupTimeout ? Remaining : SetupTimeout;
         try
         {
-            PacketCommand.Stage(() =>
-            {
-                pcap.Position = 0;
-                pcap.CopyTo(command.Input);
-                command.Input.Flush();
-                command.AwaitOutput(1, stageBudget, cancellationToken);
-            }, () =>
-            {
-                try { client.Disconnect(); }
-                catch (Exception error) { logger.LogWarning(error, "Failed to interrupt the packet upload."); }
-            }, stageBudget, cancellationToken);
+            command.Upload(pcap, timeout, cancellationToken);
         }
-        catch (TimeoutException) when (_replay.IsRunning && Remaining <= TimeSpan.Zero)
+        catch (TimeoutException) when (ReplayComplete)
         {
             return [];
         }
-        if (command.Output.ReadByte() != 'P' || !command.Active)
-            throw new IOException("tcpreplay staging failed before dispatch.");
+
         if (!_replay.IsRunning) beforeFirstReplay?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
         if (ReplayComplete) return [];
 
-        var remaining = Remaining;
-        if (remaining <= TimeSpan.Zero) return [];
-        var budget = configuration.ReplayDurationSeconds.HasValue ? (long)Math.Ceiling(remaining.TotalMilliseconds) : 0;
-        var limit = (int)Math.Min(data.Count, Math.Ceiling(remaining.TotalSeconds * configuration.ReplayRatePacketsPerSecond));
-        var expected = TimeSpan.FromSeconds((double)limit / configuration.ReplayRatePacketsPerSecond);
-        if (!_replay.IsRunning) _replay.Start();
-        command.Input.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"{budget} {limit}\n")));
-        command.Input.Flush();
-        var result = command.Finish((expected < remaining ? expected : remaining) + setupTimeout, cancellationToken);
-        _lastBurstEnd = _replay.Elapsed;
-        var timedOut = budget > 0 && (result.Status == 124 || Remaining <= TimeSpan.Zero);
-        if (result.Status != 0 && !(timedOut && result.Status == 124))
-            throw new IOException($"tcpreplay failed with exit status {result.Status}. {result.Error}");
-        var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, timedOut);
-        _durationReached = timedOut || limit < data.Count;
-        _sent += count;
-        logger.LogDebug("Confirmed {Count} packets on {Interface}.", count, configuration.TransmitInterface);
+        var count = Replay(command, data.Count, cancellationToken);
         return data.Take(count).Select(item => new DetailedData<object>
         {
             Body = item.Body,
             MetaData = item.MetaData,
             Timestamp = item.MetaData?.Packet?.TimestampUtc
         }).ToArray();
+    }
+
+    private void WaitForNextBurst(CancellationToken token)
+    {
+        if (!_lastBurstEnd.HasValue || configuration.BurstPauseMs == 0) return;
+
+        var sinceLastBurst = _replay.Elapsed - _lastBurstEnd.Value;
+        var pause = TimeSpan.FromMilliseconds(configuration.BurstPauseMs) - sinceLastBurst;
+        if (Remaining <= pause)
+        {
+            _durationReached = true;
+            return;
+        }
+
+        if (pause > TimeSpan.Zero && token.WaitHandle.WaitOne((int)Math.Ceiling(pause.TotalMilliseconds)))
+            token.ThrowIfCancellationRequested();
+    }
+
+    private int Replay(PacketCommand command, int frameCount, CancellationToken cancellationToken)
+    {
+        var remaining = Remaining;
+        if (remaining <= TimeSpan.Zero) return 0;
+        var budget = configuration.ReplayDurationSeconds.HasValue ? (long)Math.Ceiling(remaining.TotalMilliseconds) : 0;
+        var limit = (int)Math.Min(frameCount, Math.Ceiling(remaining.TotalSeconds * configuration.ReplayRatePacketsPerSecond));
+        var expected = TimeSpan.FromSeconds((double)limit / configuration.ReplayRatePacketsPerSecond);
+        if (!_replay.IsRunning) _replay.Start();
+        command.Input.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"{budget} {limit}\n")));
+        command.Input.Flush();
+        var result = command.Finish((expected < remaining ? expected : remaining) + SetupTimeout, cancellationToken);
+        _lastBurstEnd = _replay.Elapsed;
+        var timedOut = budget > 0 && (result.Status == 124 || Remaining <= TimeSpan.Zero);
+        if (result.Status != 0 && !(timedOut && result.Status == 124))
+            throw new IOException($"tcpreplay failed with exit status {result.Status}. {result.Error}");
+        var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, timedOut);
+        _durationReached = timedOut || limit < frameCount;
+        _sent += count;
+        logger.LogDebug("Confirmed {Count} packets on {Interface}.", count, configuration.TransmitInterface);
+        return count;
     }
 
     internal static int ConfirmedCount(string text, int requested, bool timedOut)

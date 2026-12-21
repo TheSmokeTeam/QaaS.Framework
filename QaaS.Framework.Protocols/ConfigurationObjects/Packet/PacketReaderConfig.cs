@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using QaaS.Framework.Configurations.CustomValidationAttributes;
 
 namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
@@ -18,23 +19,11 @@ public record PacketReaderConfig : PacketBenchConfig, IReaderConfig
     public string? BpfFilter { get; init; }
 
     /// <summary>Stops capture after this many packets.</summary>
-    [Range(1, int.MaxValue), Description("Stop after this many captured packets")]
+    [RequiredIfAny(nameof(CaptureDurationSeconds), [null])]
+    [Range(1, int.MaxValue), Description("Stop after this many captured packets or at CaptureDurationSeconds, whichever comes first")]
     public int? CapturePacketCount { get; init; }
 
     /// <summary>Stops capture after this many seconds.</summary>
     [Range(1, int.MaxValue), Description("Stop after this many seconds")]
     public int? CaptureDurationSeconds { get; init; }
-
-    /// <summary>Validates the capture interface and stop condition.</summary>
-    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public override IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        foreach (var result in base.Validate(validationContext))
-            yield return result;
-
-        if (CapturePacketCount is null && CaptureDurationSeconds is null)
-            yield return new ValidationResult(
-                "Configure CapturePacketCount or CaptureDurationSeconds for the remote capture.",
-                [nameof(CapturePacketCount), nameof(CaptureDurationSeconds)]);
-    }
 }
