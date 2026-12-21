@@ -1,0 +1,72 @@
+using System.Diagnostics;
+using Renci.SshNet;
+
+namespace QaaS.Framework.Protocols.Protocols.Packet;
+
+/// <summary>Uses OpenSSH to match the Runner's trusted host entries, including hashed names.</summary>
+internal static class PacketKnownHosts
+{
+    internal static void Configure(SshClient client, string path)
+    {
+        var connection = client.ConnectionInfo;
+        var host = connection.Host.ToLowerInvariant();
+        var endpoint = connection.Port == 22 ? host : $"[{host}]:{connection.Port}";
+        var keys = new List<(string Type, string Key)>();
+        var revoked = new HashSet<string>();
+
+        foreach (var line in Lookup(endpoint, path, connection.Timeout))
+        {
+            var fields = line.Split([' ', '\t'], 5, StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length >= 4 && fields[0] == "@revoked")
+                revoked.Add(fields[3]);
+            else if (fields.Length >= 3 && !fields[0].StartsWith('@') && !fields[0].StartsWith('#'))
+                keys.Add((fields[1], fields[2]));
+        }
+
+        keys.RemoveAll(entry => revoked.Contains(entry.Key));
+        // Negotiate a key the Runner knows even when the server offers several algorithms.
+        var algorithms = connection.HostKeyAlgorithms;
+        foreach (var algorithm in algorithms.Keys.ToArray())
+        {
+            var type = algorithm is "rsa-sha2-256" or "rsa-sha2-512" ? "ssh-rsa" : algorithm;
+            if (!keys.Any(entry => entry.Type == type)) algorithms.Remove(algorithm);
+        }
+
+        if (algorithms.Count == 0)
+            throw new InvalidOperationException($"No trusted SSH host key for {endpoint} in {path}.");
+
+        client.HostKeyReceived += (_, args) =>
+        {
+            var presented = Convert.ToBase64String(args.HostKey);
+            args.CanTrust = keys.Any(entry => entry.Key == presented);
+        };
+    }
+
+    private static string[] Lookup(string endpoint, string path, TimeSpan timeout)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Runner SSH known_hosts file not found at {path}.", path);
+
+        var tool = OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe")
+            : "/usr/bin/ssh-keygen";
+        var start = new ProcessStartInfo(tool)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true,
+            ArgumentList = { "-q", "-F", endpoint, "-f", path }
+        };
+        using var lookup = Process.Start(start)!;
+        var output = lookup.StandardOutput.ReadToEndAsync();
+        if (!lookup.WaitForExit(timeout))
+        {
+            lookup.Kill();
+            throw new TimeoutException($"SSH host lookup timed out for {endpoint}.");
+        }
+
+        if (lookup.ExitCode != 0)
+            throw new InvalidOperationException($"No trusted SSH host key found for {endpoint} in {path}.");
+        return output.GetAwaiter().GetResult().Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    }
+}

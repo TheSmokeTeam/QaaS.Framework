@@ -165,7 +165,6 @@ public class PacketProtocolSelectionTests
         var config = new PacketSenderConfig
         {
             Host = "bench",
-            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             Password = "secret",
             TransmitInterface = "eth0"
@@ -188,7 +187,6 @@ public class PacketProtocolSelectionTests
         var config = new PacketReaderConfig
         {
             Host = "bench",
-            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             Password = "secret",
             CaptureInterface = "eth0",
@@ -209,7 +207,6 @@ public class PacketProtocolSelectionTests
         var config = new PacketReaderConfig
         {
             Host = "bench",
-            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             CaptureInterface = "eth0",
             CaptureDurationSeconds = 1,
@@ -228,7 +225,6 @@ public class PacketProtocolSelectionTests
         var config = new PacketReaderConfig
         {
             Host = "bench",
-            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             Password = "password",
             CaptureInterface = "eth0",
@@ -245,7 +241,6 @@ public class PacketProtocolSelectionTests
         var configuration = new PacketReaderConfig
         {
             Host = "bench",
-            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             CaptureInterface = "eth0"
         };
@@ -271,14 +266,13 @@ public class PacketProtocolSelectionTests
         Assert.Throws<IOException>(() => PacketSenderProtocol.ConfirmedCount(output, 3, false));
 
     [Test]
-    public void Replay_RejectsNegativeLimitsAndInvalidFingerprint()
+    public void Replay_RejectsInvalidLimits()
     {
         var config = new PacketSenderConfig
         {
             Host = "host",
             Username = "user",
             Password = "password",
-            HostKeySha256 = "invalid",
             ReplayPacketCount = 0,
             ReplayDurationSeconds = -1,
             BurstPauseMs = -1,
@@ -288,6 +282,6 @@ public class PacketProtocolSelectionTests
         var errors = new List<ValidationResult>();
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.False);
         Assert.That(errors.SelectMany(e => e.MemberNames), Is.EquivalentTo(new[]
-            { "HostKeySha256", "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs" }));
+            { "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs" }));
     }
 }

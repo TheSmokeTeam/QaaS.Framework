@@ -8,15 +8,11 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
 public abstract record BasePacketConfig
 {
-    [Required, Description("SSH server hostname or IP address")]
+    [Required, Description("SSH server hostname or IP address. The Runner uses OpenSSH ssh-keygen to look up its trusted key in ~/.ssh/known_hosts")]
     public string Host { get; set; } = string.Empty;
 
     [Range(1, 65535), Description("SSH server port"), DefaultValue(22)]
     public int Port { get; set; } = 22;
-
-    [Required, RegularExpression(@"^SHA256:[A-Za-z0-9+/]{43}$"),
-     Description("Expected SSH server host key fingerprint in OpenSSH SHA256 format")]
-    public string HostKeySha256 { get; set; } = string.Empty;
 
     [Required, Description("SSH username")]
     public string Username { get; set; } = string.Empty;

@@ -25,10 +25,12 @@ internal static class PacketProtocolSupport
         var client = new SshClient(new ConnectionInfo(config.Host, config.Port, config.Username, auth.ToArray())
         { Timeout = timeout })
         { KeepAliveInterval = TimeSpan.FromSeconds(10) };
-        client.HostKeyReceived += (_, e) =>
-            e.CanTrust = string.Equals("SHA256:" + e.FingerPrintSHA256, config.HostKeySha256, StringComparison.Ordinal);
         try
         {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(home))
+                throw new InvalidOperationException("Cannot locate the Runner account's SSH user profile.");
+            PacketKnownHosts.Configure(client, Path.Combine(home, ".ssh", "known_hosts"));
             client.Connect();
             return client;
         }
