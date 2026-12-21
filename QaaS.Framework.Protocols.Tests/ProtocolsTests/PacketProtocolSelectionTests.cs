@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using System.Reflection;
 using Microsoft.Extensions.Logging.Abstractions;
 using QaaS.Framework.Configurations;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
@@ -13,6 +15,27 @@ namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 [TestFixture]
 public class PacketProtocolSelectionTests
 {
+    [TestCase(typeof(PacketSenderConfig))]
+    [TestCase(typeof(PacketReaderConfig))]
+    public void PacketConfiguration_DescribesOptionalDefaults(Type type)
+    {
+        var config = Activator.CreateInstance(type);
+        foreach (var property in type.GetProperties().Where(p => !p.IsDefined(typeof(RequiredAttribute))))
+        {
+            var declared = property.GetCustomAttribute<DefaultValueAttribute>();
+            Assert.That(declared, Is.Not.Null, property.Name);
+            Assert.That(declared!.Value, Is.EqualTo(property.GetValue(config)), property.Name);
+        }
+    }
+
+    [Test]
+    public void PacketConfiguration_ExposesOnlyToolsUsedByTheAction()
+    {
+        Assert.That(typeof(PacketReaderConfig).GetProperty(nameof(PacketSenderConfig.TcpreplayPath)), Is.Null);
+        Assert.That(typeof(PacketReaderConfig).GetProperty(nameof(PacketSenderConfig.RemoteTempDirectory)), Is.Null);
+        Assert.That(typeof(PacketSenderConfig).GetProperty(nameof(PacketReaderConfig.DumpcapPath)), Is.Null);
+    }
+
     [Test]
     public void SenderFactory_CreatesPacketChunkSender()
     {
@@ -107,6 +130,24 @@ public class PacketProtocolSelectionTests
         Assert.That(script, Does.Contain("HasExited"));
     }
 
+    [TestCase(null, null, null)]
+    [TestCase(10, null, 10L)]
+    [TestCase(null, 2, 20L)]
+    [TestCase(5, 2, 5L)]
+    [TestCase(25, 2, 20L)]
+    [TestCase(null, int.MaxValue, 21474836470L)]
+    public void ReplayLimit_UsesTheFirstStopCondition(int? count, int? seconds, long? expected)
+    {
+        var config = new PacketSenderConfig
+        {
+            ReplayRatePacketsPerSecond = 10,
+            ReplayPacketCount = count,
+            ReplayDurationSeconds = seconds
+        };
+
+        Assert.That(PacketSenderProtocol.GetReplayLimit(config), Is.EqualTo(expected));
+    }
+
     [Test]
     public void TimedReplay_UsesAnOrderlyPacketLimitBeforeTheDeadline()
     {
@@ -135,8 +176,27 @@ public class PacketProtocolSelectionTests
             Is.EquivalentTo(new[] { nameof(config.ReplayRatePacketsPerSecond) }));
         Assert.That(typeof(PacketSenderConfig).GetProperty(nameof(config.ReplayRatePacketsPerSecond))!
             .IsDefined(typeof(RequiredAttribute), true), Is.True);
-        foreach (var name in new[] { nameof(config.RemoteTempDirectory), nameof(config.DumpcapPath), nameof(config.TcpreplayPath) })
+        foreach (var name in new[] { nameof(config.RemoteTempDirectory), nameof(config.TcpreplayPath) })
             Assert.That(typeof(PacketSenderConfig).GetProperty(name)!.IsDefined(typeof(RequiredAttribute), true), Is.False);
+    }
+
+    [TestCase(0, false)]
+    [TestCase(301, true)]
+    [TestCase(int.MaxValue, false)]
+    public void CommandTimeout_AllowsLongSetupsWithinTimerLimits(int seconds, bool valid)
+    {
+        var config = new PacketReaderConfig
+        {
+            Host = "bench",
+            HostKeySha256 = "SHA256:" + new string('a', 43),
+            Username = "qaas",
+            Password = "secret",
+            CaptureInterface = "eth0",
+            CapturePacketCount = 1,
+            CommandTimeoutSeconds = seconds
+        };
+
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
     }
 
     [TestCase("password", null, null, true)]
@@ -161,9 +221,9 @@ public class PacketProtocolSelectionTests
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
     }
 
-    [TestCase("dumpcap", "", true)]
-    [TestCase(" ", "tcpreplay", false)]
-    public void Reader_OnlyRequiresTheCaptureTool(string captureTool, string replayTool, bool valid)
+    [TestCase("dumpcap", true)]
+    [TestCase(" ", false)]
+    public void Reader_RequiresTheCaptureTool(string captureTool, bool valid)
     {
         var config = new PacketReaderConfig
         {
@@ -173,8 +233,7 @@ public class PacketProtocolSelectionTests
             Password = "password",
             CaptureInterface = "eth0",
             CapturePacketCount = 1,
-            DumpcapPath = captureTool,
-            TcpreplayPath = replayTool
+            DumpcapPath = captureTool
         };
 
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));

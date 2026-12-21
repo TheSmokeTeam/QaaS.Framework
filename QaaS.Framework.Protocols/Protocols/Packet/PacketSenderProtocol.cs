@@ -23,8 +23,17 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     private TimeSpan Remaining => configuration.ReplayDurationSeconds is { } seconds
         ? TimeSpan.FromSeconds(seconds) - _replay.Elapsed : TimeSpan.MaxValue;
 
+    /// <summary>Limits source selection by the packet count and the number of packets that fit in the replay duration.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public static long? GetReplayLimit(PacketSenderConfig config)
+    {
+        if (config.ReplayDurationSeconds is not { } seconds) return config.ReplayPacketCount;
+        var timed = (long)seconds * config.ReplayRatePacketsPerSecond;
+        return config.ReplayPacketCount is { } count ? Math.Min(count, timed) : timed;
+    }
+
     /// <summary>Indicates that a configured packet count or duration has been reached.</summary>
-    public bool ReplayComplete => _durationReached || _sent >= configuration.GetReplayLimit() || Remaining <= TimeSpan.Zero;
+    public bool ReplayComplete => _durationReached || _sent >= GetReplayLimit(configuration) || Remaining <= TimeSpan.Zero;
 
     /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
@@ -55,7 +64,7 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         var client = _client ?? throw new InvalidOperationException("Packet sender is not connected.");
         cancellationToken.ThrowIfCancellationRequested();
         if (ReplayComplete) return [];
-        if (configuration.GetReplayLimit() is { } max && max - _sent < int.MaxValue)
+        if (GetReplayLimit(configuration) is { } max && max - _sent < int.MaxValue)
             chunkDataToSend = chunkDataToSend.Take((int)(max - _sent));
         var data = chunkDataToSend.ToList();
         if (data.Count == 0) return [];

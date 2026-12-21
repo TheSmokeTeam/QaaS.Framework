@@ -1,40 +1,34 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using QaaS.Framework.Configurations.CustomValidationAttributes;
 
 namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
-/// <summary>
-/// Packet replay configuration for a remote bench.
-/// </summary>
+/// <summary>Replays packets with tcpreplay.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public record PacketSenderConfig : PacketBenchConfig, ISenderConfig
+public record PacketSenderConfig : BasePacketConfig, ISenderConfig
 {
-    /// <summary>Network interface on the remote bench used by tcpreplay.</summary>
-    [Required, Description("Network interface on the remote bench used by tcpreplay")]
-    public string TransmitInterface { get; init; } = string.Empty;
+    [Required, Description("Network interface to transmit through")]
+    public string TransmitInterface { get; set; } = string.Empty;
 
-    /// <summary>Requested replay rate in packets per second.</summary>
-    [Required, Range(1, int.MaxValue), Description("Requested replay rate in packets per second")]
-    public int ReplayRatePacketsPerSecond { get; init; }
+    [RequiredOrNullBasedOnOtherFieldsConfiguration([nameof(TransmitInterface)], true),
+     Description("Path or command name of tcpreplay on the bench"), DefaultValue("tcpreplay")]
+    public string TcpreplayPath { get; set; } = "tcpreplay";
 
-    /// <summary>Minimum pause between consecutive packet bursts in milliseconds.</summary>
-    [Range(0, int.MaxValue), DefaultValue(0), Description("Minimum milliseconds between bursts. Zero streams without an extra pause.")]
-    public int BurstPauseMs { get; init; }
+    [RequiredOrNullBasedOnOtherFieldsConfiguration([nameof(TransmitInterface)], true), DefaultValue("/tmp/qaas"),
+     Description("Directory for temporary replay files on the bench. Use an absolute Windows path on Windows")]
+    public string RemoteTempDirectory { get; set; } = "/tmp/qaas";
 
-    /// <summary>Maximum number of frames to replay across all source passes.</summary>
-    [Range(1, int.MaxValue), Description("Stop replay after this many frames, across all iterations")]
-    public int? ReplayPacketCount { get; init; }
+    [Required, Range(1, int.MaxValue), Description("Replay rate in packets per second")]
+    public int ReplayRatePacketsPerSecond { get; set; }
 
-    /// <summary>Replay deadline from the first dispatch including subsequent burst pauses.</summary>
-    [Range(1, int.MaxValue), Description("Stop replay after this many seconds or at ReplayPacketCount, whichever comes first")]
-    public int? ReplayDurationSeconds { get; init; }
+    [Range(0, int.MaxValue), Description("Minimum pause in milliseconds between bursts"), DefaultValue(0)]
+    public int BurstPauseMs { get; set; } = 0;
 
-    /// <summary>Returns the maximum frames allowed by both the requested rate and the replay limits.</summary>
-    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public long? GetReplayLimit()
-    {
-        if (ReplayDurationSeconds is not { } seconds) return ReplayPacketCount;
-        var timed = (long)seconds * ReplayRatePacketsPerSecond;
-        return ReplayPacketCount is { } count ? Math.Min(count, timed) : timed;
-    }
+    [Range(1, int.MaxValue), Description("Maximum packets to replay across all iterations"), DefaultValue(null)]
+    public int? ReplayPacketCount { get; set; }
+
+    [Range(1, int.MaxValue), DefaultValue(null),
+     Description("Maximum replay time in seconds from the first transmission, including pauses between bursts")]
+    public int? ReplayDurationSeconds { get; set; }
 }

@@ -8,7 +8,7 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 
 internal static class PacketProtocolSupport
 {
-    internal static SshClient Connect(PacketBenchConfig config)
+    internal static SshClient Connect(BasePacketConfig config)
     {
         var auth = new List<AuthenticationMethod>();
         if (!string.IsNullOrWhiteSpace(config.Password))
