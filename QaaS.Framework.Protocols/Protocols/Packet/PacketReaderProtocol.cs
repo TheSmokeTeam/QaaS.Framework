@@ -6,60 +6,39 @@ using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
-/// <summary>
-/// Captures packets on a remote network bench over SSH.
-/// </summary>
+/// <summary>Streams binary dumpcap output over SSH without staging a capture file.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public sealed class PacketReaderProtocol : IChunkReader, IDisposable
+public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogger logger) : IChunkReader, IDisposable
 {
-    private readonly PacketReaderConfig _configuration;
-    private readonly ILogger _logger;
-    private SshClient? _ssh;
-    private SftpClient? _sftp;
-    private string? _capturePath;
-    private string? _pidPath;
-    private string? _errorPath;
-    private bool _captureStarted;
+    private SshClient? _client;
+    private PacketCommand? _command;
+    private readonly byte[] _header = new byte[24];
 
-    /// <summary>Creates a packet reader for the supplied remote bench configuration.</summary>
-    public PacketReaderProtocol(PacketReaderConfig configuration, ILogger logger)
-    {
-        _configuration = configuration;
-        _logger = logger;
-    }
+    /// <summary>Indicates that the capture process is still running.</summary>
+    public bool IsCapturing => _command?.Active == true;
 
-    /// <summary>Returns null because packet chunks are already raw bytes.</summary>
+    /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public SerializationType? GetSerializationType() => null;
 
-    /// <summary>Connects to the remote packet bench and starts a capture.</summary>
+    /// <summary>Starts the packet reader on its own SSH channel.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public void Connect()
-    {
-        var id = Guid.NewGuid().ToString("N");
-        _capturePath = CombineRemotePath($"qaas-capture-{id}.pcap");
-        _pidPath = CombineRemotePath($"qaas-capture-{id}.pid");
-        _errorPath = CombineRemotePath($"qaas-capture-{id}.err");
-        var outputPath = CombineRemotePath($"qaas-capture-{id}.out");
+    public void Connect() => Connect(CancellationToken.None);
 
-        _ssh = new SshClient(PacketProtocolSupport.CreateConnection(_configuration));
-        _sftp = new SftpClient(PacketProtocolSupport.CreateConnection(_configuration));
+    /// <summary>Starts capture and validates this process's PCAP header before returning.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public void Connect(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_client != null) throw new InvalidOperationException("Packet capture already connected.");
+        _client = PacketProtocolSupport.Connect(configuration);
         try
         {
-            _ssh.Connect();
-            _sftp.Connect();
-            var ready = PacketProtocolSupport.RunCommand(
-                _ssh,
-                _configuration,
-                PacketProtocolSupport.BuildCaptureStartCommand(
-                    _configuration,
-                    _capturePath,
-                    _pidPath,
-                    outputPath,
-                    _errorPath));
-            if (ready.ExitStatus is not 0)
-                throw new IOException($"dumpcap failed to start with exit code {ready.ExitStatus}: {ready.Error}");
-            _captureStarted = true;
+            _command = new PacketCommand(_client, PacketProtocolSupport.CaptureCommand(configuration), logger);
+            _command.AwaitOutput(_header.Length, TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds), cancellationToken);
+            _command.Output.ReadExactly(_header);
+            using var header = new MemoryStream(_header, writable: false);
+            _ = PacketPcapCodec.Read(header).Any();
         }
         catch
         {
@@ -68,95 +47,35 @@ public sealed class PacketReaderProtocol : IChunkReader, IDisposable
         }
     }
 
-    /// <summary>Waits for capture completion and returns the captured packet chunk.</summary>
+    /// <summary>Returns captured frames in their original receive order.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public IEnumerable<DetailedData<object>> ReadChunk(TimeSpan timeout)
+    public IEnumerable<DetailedData<object>> ReadChunk(TimeSpan timeout) => ReadChunk(timeout, CancellationToken.None);
+
+    /// <summary>Returns matching frames in capture order, bounded by the consumer timeout.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public IEnumerable<DetailedData<object>> ReadChunk(TimeSpan timeout, CancellationToken cancellationToken)
     {
-        EnsureConnected();
-        var wait = PacketProtocolSupport.RunCommand(
-            _ssh!,
-            _configuration,
-            PacketProtocolSupport.BuildCaptureWaitCommand(
-                _configuration,
-                _pidPath!,
-                _errorPath!,
-                timeout),
-            timeout + TimeSpan.FromSeconds(5));
-        if (wait.ExitStatus is 124)
-        {
-            StopCapture();
-            throw new TimeoutException($"dumpcap did not finish within {timeout}.");
-        }
-
-        if (wait.ExitStatus is not 0)
-            throw new IOException($"dumpcap failed with exit code {wait.ExitStatus}: {wait.Error}");
-
+        var command = _command ?? throw new InvalidOperationException("Packet capture has not started.");
         using var stream = new MemoryStream();
-        _sftp!.DownloadFile(_capturePath!, stream);
+        stream.Write(_header);
+        var result = command.Finish(timeout, cancellationToken, stream);
+        if (result.Status != 0)
+            throw new IOException($"dumpcap failed with status {result.Status}. {result.Error}");
         stream.Position = 0;
-        var packets = PacketPcapCodec.Read(stream).ToArray();
-        _logger.LogDebug("Captured {PacketCount} packets on {CaptureInterface}.", packets.Length, _configuration.CaptureInterface);
-        CleanupRemoteFiles();
-        _captureStarted = false;
-        return packets;
+        foreach (var frame in PacketPcapCodec.Read(stream)) yield return frame;
     }
 
-    /// <summary>Stops any active capture, removes temporary files, and disconnects.</summary>
+    /// <summary>Stops this action and closes its SSH channel.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Disconnect()
     {
-        if (_captureStarted)
-            StopCapture();
-        CleanupRemoteFiles();
-        _sftp?.Disconnect();
-        _ssh?.Disconnect();
-        _sftp?.Dispose();
-        _ssh?.Dispose();
-        _sftp = null;
-        _ssh = null;
+        _command?.Dispose();
+        _command = null;
+        _client?.Dispose();
+        _client = null;
     }
 
-    /// <summary>Disconnects and disposes the packet reader.</summary>
+    /// <summary>Releases the SSH session.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Dispose() => Disconnect();
-
-    private void StopCapture()
-    {
-        try
-        {
-            if (_ssh?.IsConnected == true && _pidPath is not null)
-                PacketProtocolSupport.RunCommand(
-                    _ssh,
-                    _configuration,
-                    PacketProtocolSupport.BuildCaptureStopCommand(_configuration, _pidPath));
-        }
-        finally
-        {
-            _captureStarted = false;
-        }
-    }
-
-    private void CleanupRemoteFiles()
-    {
-        if (_ssh?.IsConnected != true)
-            return;
-
-        var paths = new[] { _capturePath, _pidPath, _errorPath }
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Cast<string>()
-            .ToArray();
-        if (paths.Length > 0)
-            PacketProtocolSupport.RunCommand(
-                _ssh,
-                _configuration,
-                PacketProtocolSupport.BuildDeleteCommand(_configuration, paths));
-    }
-
-    private string CombineRemotePath(string fileName) =>
-        $"{_configuration.RemoteTempDirectory.TrimEnd('/', '\\')}/{fileName}";
-
-    private void EnsureConnected()
-    {
-        if (_ssh?.IsConnected != true || _sftp?.IsConnected != true || !_captureStarted)
-            throw new InvalidOperationException("Packet reader is not capturing on the remote bench.");
-    }
 }

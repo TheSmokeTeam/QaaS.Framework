@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 using QaaS.Framework.SDK.Session.DataObjects;
@@ -6,122 +10,147 @@ using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
-/// <summary>
-/// Replays packet chunks on a remote network bench over SSH.
-/// </summary>
+/// <summary>Stages and replays ordered packet bursts with tcpreplay over SSH.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public sealed class PacketSenderProtocol : IChunkSender, IDisposable
+public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger) : IChunkSender, IDisposable
 {
-    private readonly PacketSenderConfig _configuration;
-    private readonly ILogger _logger;
-    private SshClient? _ssh;
-    private SftpClient? _sftp;
+    private SshClient? _client;
+    private readonly Stopwatch _replay = new();
+    private TimeSpan? _lastBurstEnd;
+    private long _sent;
+    private bool _durationReached;
+    private TimeSpan Remaining => configuration.ReplayDurationSeconds is { } seconds
+        ? TimeSpan.FromSeconds(seconds) - _replay.Elapsed : TimeSpan.MaxValue;
 
-    /// <summary>Creates a packet sender for the supplied remote bench configuration.</summary>
-    public PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger)
-    {
-        _configuration = configuration;
-        _logger = logger;
-    }
+    /// <summary>Indicates that a configured packet count or duration has been reached.</summary>
+    public bool ReplayComplete => _durationReached || _sent >= configuration.GetReplayLimit() || Remaining <= TimeSpan.Zero;
 
-    /// <summary>Returns null because packet chunks are already raw bytes.</summary>
+    /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public SerializationType? GetSerializationType() => null;
 
-    /// <summary>Connects to the remote packet bench and prepares its temporary directory.</summary>
+    /// <summary>Starts the packet sender on its own SSH channel.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Connect()
     {
-        var connection = PacketProtocolSupport.CreateConnection(_configuration);
-        _ssh = new SshClient(connection);
-        _sftp = new SftpClient(PacketProtocolSupport.CreateConnection(_configuration));
-        try
-        {
-            _ssh.Connect();
-            _sftp.Connect();
-            var ensureDirectory = PacketProtocolSupport.BuildEnsureDirectoryCommand(_configuration);
-            var directoryResult = PacketProtocolSupport.RunCommand(_ssh, _configuration, ensureDirectory);
-            if (directoryResult.ExitStatus is not 0)
-                throw new IOException($"Failed to prepare the remote packet directory: {directoryResult.Error}");
-        }
-        catch
-        {
-            Disconnect();
-            throw;
-        }
+        if (_client != null) throw new InvalidOperationException("Packet sender already connected.");
+        _client = PacketProtocolSupport.Connect(configuration);
+        _replay.Reset();
+        _lastBurstEnd = null;
+        _durationReached = false;
+        _sent = 0;
     }
 
-    /// <summary>Uploads and replays one packet chunk, preserving packet metadata in the result.</summary>
+    /// <summary>Stages a burst and returns the confirmed replayed frames.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend)
-    {
-        ArgumentNullException.ThrowIfNull(chunkDataToSend);
-        EnsureConnected();
-        var data = chunkDataToSend.ToList();
-        if (data.Count == 0)
-            return [];
+    public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend) =>
+        SendChunk(chunkDataToSend, null, CancellationToken.None);
 
-        var fileName = $"qaas-replay-{Guid.NewGuid():N}.pcap";
-        var remotePath = CombineRemotePath(fileName);
+    /// <summary>Stages one PCAP and invokes the readiness callback immediately before first dispatch.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
+    public IReadOnlyList<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend,
+        Action? beforeFirstReplay, CancellationToken cancellationToken)
+    {
+        var client = _client ?? throw new InvalidOperationException("Packet sender is not connected.");
+        cancellationToken.ThrowIfCancellationRequested();
+        if (ReplayComplete) return [];
+        if (configuration.GetReplayLimit() is { } max && max - _sent < int.MaxValue)
+            chunkDataToSend = chunkDataToSend.Take((int)(max - _sent));
+        var data = chunkDataToSend.ToList();
+        if (data.Count == 0) return [];
+        if (_lastBurstEnd.HasValue && configuration.BurstPauseMs > 0)
+        {
+            var pause = TimeSpan.FromMilliseconds(configuration.BurstPauseMs) - (_replay.Elapsed - _lastBurstEnd.Value);
+            var available = Remaining;
+            if (available <= pause)
+            {
+                _durationReached = true;
+                return [];
+            }
+            if (pause > TimeSpan.Zero && cancellationToken.WaitHandle.WaitOne((int)Math.Ceiling(pause.TotalMilliseconds)))
+                cancellationToken.ThrowIfCancellationRequested();
+        }
+        if (ReplayComplete) return [];
+
+        using var pcap = new MemoryStream();
+        PacketPcapCodec.Write(pcap, data);
+        var setupTimeout = TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
+        using var command = new PacketCommand(client, PacketProtocolSupport.ReplayCommand(configuration, pcap.Length), logger);
+        var stageBudget = _replay.IsRunning && Remaining < setupTimeout ? Remaining : setupTimeout;
         try
         {
-            using var stream = new MemoryStream(PacketPcapCodec.Write(data));
-            _sftp!.UploadFile(stream, remotePath, canOverride: true);
-            var command = PacketProtocolSupport.RunCommand(
-                _ssh!,
-                _configuration,
-                PacketProtocolSupport.BuildReplayCommand(_configuration, remotePath));
-            if (command.ExitStatus is not 0)
-                throw new IOException($"tcpreplay failed with exit code {command.ExitStatus}: {command.Error}");
-
-            _logger.LogDebug("Replayed {PacketCount} packets on {TransmitInterface}.", data.Count, _configuration.TransmitInterface);
-            return data.Select(item => new DetailedData<object>
+            PacketCommand.Stage(() =>
             {
-                Body = item.Body,
-                MetaData = item.MetaData,
-                Timestamp = item.MetaData?.Packet?.TimestampUtc
-            }).ToArray();
+                pcap.Position = 0;
+                pcap.CopyTo(command.Input);
+                command.Input.Flush();
+                command.AwaitOutput(1, stageBudget, cancellationToken);
+            }, () =>
+            {
+                try { client.Disconnect(); }
+                catch (Exception error) { logger.LogWarning(error, "Failed to interrupt the packet upload."); }
+            }, stageBudget, cancellationToken);
         }
-        finally
+        catch (TimeoutException) when (_replay.IsRunning && Remaining <= TimeSpan.Zero)
         {
-            TryDelete(remotePath);
+            return [];
         }
+        if (command.Output.ReadByte() != 'P' || !command.Active)
+            throw new IOException("tcpreplay staging failed before dispatch.");
+        if (!_replay.IsRunning) beforeFirstReplay?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (ReplayComplete) return [];
+
+        var remaining = Remaining;
+        if (remaining <= TimeSpan.Zero) return [];
+        var budget = configuration.ReplayDurationSeconds.HasValue ? (long)Math.Ceiling(remaining.TotalMilliseconds) : 0;
+        var limit = (int)Math.Min(data.Count, Math.Ceiling(remaining.TotalSeconds * configuration.ReplayRatePacketsPerSecond));
+        var expected = TimeSpan.FromSeconds((double)limit / configuration.ReplayRatePacketsPerSecond);
+        if (!_replay.IsRunning) _replay.Start();
+        command.Input.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"{budget} {limit}\n")));
+        command.Input.Flush();
+        var result = command.Finish((expected < remaining ? expected : remaining) + setupTimeout, cancellationToken);
+        _lastBurstEnd = _replay.Elapsed;
+        var timedOut = budget > 0 && (result.Status == 124 || Remaining <= TimeSpan.Zero);
+        if (result.Status != 0 && !(timedOut && result.Status == 124))
+            throw new IOException($"tcpreplay failed with exit status {result.Status}. {result.Error}");
+        var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, timedOut);
+        _durationReached = timedOut || limit < data.Count;
+        _sent += count;
+        logger.LogDebug("Confirmed {Count} packets on {Interface}.", count, configuration.TransmitInterface);
+        return data.Take(count).Select(item => new DetailedData<object>
+        {
+            Body = item.Body,
+            MetaData = item.MetaData,
+            Timestamp = item.MetaData?.Packet?.TimestampUtc
+        }).ToArray();
     }
 
-    /// <summary>Disconnects from the remote packet bench and disposes its clients.</summary>
+    internal static int ConfirmedCount(string text, int requested, bool timedOut)
+    {
+        int Counter(string label)
+        {
+            var match = Regex.Match(text, $@"(?m)^\s*{label} packets:\s*(\d+)\s*$", RegexOptions.CultureInvariant);
+            return int.TryParse(match.Groups[1].Value, CultureInfo.InvariantCulture, out var value)
+                ? value : throw new IOException($"Missing tcpreplay {label} packet counter. Replay outcome is unknown.");
+        }
+
+        var sent = Counter("Successful");
+        if (Counter("Failed") != 0 || Counter("Truncated") != 0 || sent > requested || (!timedOut && sent != requested))
+            throw new IOException($"tcpreplay could not confirm ordered transmission of all {requested} packets.");
+        return sent;
+    }
+
+    /// <summary>Stops this action and closes its SSH channel.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Disconnect()
     {
-        _sftp?.Disconnect();
-        _ssh?.Disconnect();
-        _sftp?.Dispose();
-        _ssh?.Dispose();
-        _sftp = null;
-        _ssh = null;
+        _client?.Dispose();
+        _client = null;
+        _replay.Stop();
     }
 
-    /// <summary>Disconnects and disposes the packet sender.</summary>
+    /// <summary>Releases the SSH session.</summary>
+    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Dispose() => Disconnect();
-
-    private string CombineRemotePath(string fileName) =>
-        $"{_configuration.RemoteTempDirectory.TrimEnd('/', '\\')}/{fileName}";
-
-    private void TryDelete(string path)
-    {
-        try
-        {
-            if (_sftp?.IsConnected == true && _sftp.Exists(path))
-                _sftp.DeleteFile(path);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to delete remote packet replay file {RemotePath}.", path);
-        }
-    }
-
-    private void EnsureConnected()
-    {
-        if (_ssh?.IsConnected != true || _sftp?.IsConnected != true)
-            throw new InvalidOperationException("Packet sender is not connected to the remote bench.");
-    }
 }

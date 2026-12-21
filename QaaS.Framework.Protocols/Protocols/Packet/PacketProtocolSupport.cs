@@ -1,5 +1,7 @@
+using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 using Renci.SshNet;
 
@@ -7,110 +9,183 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 
 internal static class PacketProtocolSupport
 {
-    public static SshCommand RunCommand(
-        SshClient client,
-        PacketBenchConfig configuration,
-        string commandText,
-        TimeSpan? timeout = null)
+    internal static SshClient Connect(PacketBenchConfig config)
     {
-        var command = client.CreateCommand(commandText);
-        command.CommandTimeout = timeout ?? TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
-        command.Execute();
-        return command;
-    }
-
-    public static ConnectionInfo CreateConnection(PacketBenchConfig configuration)
-    {
-        var authenticationMethods = new List<AuthenticationMethod>();
-
-        if (!string.IsNullOrWhiteSpace(configuration.Password))
-            authenticationMethods.Add(new PasswordAuthenticationMethod(configuration.Username, configuration.Password));
-
-        if (!string.IsNullOrWhiteSpace(configuration.PrivateKeyPath))
+        Validator.ValidateObject(config, new ValidationContext(config), true);
+        var auth = new List<AuthenticationMethod>();
+        if (!string.IsNullOrWhiteSpace(config.Password))
+            auth.Add(new PasswordAuthenticationMethod(config.Username, config.Password));
+        if (!string.IsNullOrWhiteSpace(config.PrivateKeyPath))
         {
-            var keyFile = string.IsNullOrWhiteSpace(configuration.PrivateKeyPassphrase)
-                ? new PrivateKeyFile(configuration.PrivateKeyPath)
-                : new PrivateKeyFile(configuration.PrivateKeyPath, configuration.PrivateKeyPassphrase);
-            authenticationMethods.Add(new PrivateKeyAuthenticationMethod(configuration.Username, keyFile));
+            var key = string.IsNullOrEmpty(config.PrivateKeyPassphrase)
+                ? new PrivateKeyFile(config.PrivateKeyPath)
+                : new PrivateKeyFile(config.PrivateKeyPath, config.PrivateKeyPassphrase);
+            auth.Add(new PrivateKeyAuthenticationMethod(config.Username, key));
         }
 
-        if (authenticationMethods.Count == 0)
-            throw new ArgumentException(
-                "Configure Password or PrivateKeyPath for the remote bench SSH connection.",
-                nameof(configuration));
-
-        return new ConnectionInfo(
-            configuration.Host,
-            configuration.Port,
-            configuration.Username,
-            authenticationMethods.ToArray());
+        var timeout = TimeSpan.FromSeconds(config.CommandTimeoutSeconds);
+        var client = new SshClient(new ConnectionInfo(config.Host, config.Port, config.Username, auth.ToArray())
+        { Timeout = timeout })
+        { KeepAliveInterval = TimeSpan.FromSeconds(10) };
+        client.HostKeyReceived += (_, e) =>
+            e.CanTrust = string.Equals("SHA256:" + e.FingerPrintSHA256, config.HostKeySha256, StringComparison.Ordinal);
+        try
+        {
+            client.Connect();
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
     }
 
-    public static string BuildReplayCommand(PacketSenderConfig configuration, string pcapPath) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? $"& {QuotePowerShell(configuration.TcpreplayPath)} --intf1={QuotePowerShell(configuration.TransmitInterface)} --pps={configuration.ReplayRatePacketsPerSecond.ToString(CultureInfo.InvariantCulture)} {QuotePowerShell(pcapPath)}"
-            : $"{QuoteBash(configuration.TcpreplayPath)} --intf1={QuoteBash(configuration.TransmitInterface)} --pps={configuration.ReplayRatePacketsPerSecond.ToString(CultureInfo.InvariantCulture)} {QuoteBash(pcapPath)}";
-
-    public static string BuildEnsureDirectoryCommand(PacketBenchConfig configuration) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? $"New-Item -ItemType Directory -Force {QuotePowerShell(configuration.RemoteTempDirectory)} | Out-Null"
-            : $"mkdir -p {QuoteBash(configuration.RemoteTempDirectory)}";
-
-    public static string BuildCaptureStartCommand(PacketReaderConfig configuration, string capturePath, string pidPath, string outputPath, string errorPath)
+    internal static string CaptureCommand(PacketReaderConfig config)
     {
-        var arguments = BuildDumpcapArguments(configuration, capturePath);
-        return configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? BuildWindowsCaptureStart(configuration, arguments, pidPath, outputPath, errorPath)
-            : BuildLinuxCaptureStart(configuration, arguments, pidPath, outputPath, errorPath);
+        var windows = config.OperatingSystem == PacketOperatingSystem.Windows;
+        string Arg(string value) => windows ? WindowsArgument(value) : Quote(value);
+        var args = $"-i {Arg(config.CaptureInterface)} -F pcap -w -";
+        if (config.CapturePacketCount is { } count) args += $" -c {count}";
+        if (config.CaptureDurationSeconds is { } seconds) args += $" -a duration:{seconds}";
+        if (!string.IsNullOrWhiteSpace(config.BpfFilter)) args += $" -f {Arg(config.BpfFilter)}";
+        return windows
+            ? WindowsJob(config.DumpcapPath, args)
+            : LinuxJob($"{Quote(config.DumpcapPath)} {args}");
     }
 
-    public static string BuildCaptureWaitCommand(PacketReaderConfig configuration, string pidPath, string errorPath, TimeSpan timeout)
+    // Stage the bytes on the command's stdin before signalling readiness. The same channel
+    // carries the dispatch line and stays open as the lifetime of the tool, including over SSH loss.
+    internal static string ReplayCommand(PacketSenderConfig config, long bytes)
     {
-        var timeoutMilliseconds = Math.Max(1000, (int)Math.Ceiling(timeout.TotalMilliseconds));
-        return configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? $"$deadline=(Get-Date).AddMilliseconds({timeoutMilliseconds}); while ((Get-Date) -lt $deadline) {{ $p=Get-Process -Id (Get-Content -Raw {QuotePowerShell(pidPath)}) -ErrorAction SilentlyContinue; if ($null -eq $p) {{ exit 0 }}; Start-Sleep -Milliseconds 100 }}; Get-Content -ErrorAction SilentlyContinue {QuotePowerShell(errorPath)}; exit 124"
-            : $"deadline=$(($(date +%s%3N)+{timeoutMilliseconds})); while kill -0 $(cat {QuoteBash(pidPath)}) 2>/dev/null; do [ $(date +%s%3N) -ge $deadline ] && {{ cat {QuoteBash(errorPath)} >&2; exit 124; }}; sleep 0.1; done; exit 0";
+        var filename = $"qaas-replay-{Guid.NewGuid():N}.pcap";
+        var path = config.RemoteTempDirectory.TrimEnd('/', '\\') + "/" + filename;
+        var rate = config.ReplayRatePacketsPerSecond.ToString(CultureInfo.InvariantCulture);
+        if (config.OperatingSystem == PacketOperatingSystem.Windows)
+        {
+            var args = $"--intf1={WindowsArgument(config.TransmitInterface)} --pps={rate} {WindowsArgument(path)}";
+            var prepare = $$"""
+                $path = {{PowerShell(path)}}
+                [IO.Directory]::CreateDirectory({{PowerShell(config.RemoteTempDirectory)}}) | Out-Null
+                $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+                $owned = $true
+                try {
+                    $left = {{bytes}}
+                    $buffer = New-Object byte[] 65536
+                    while ($left -gt 0) {
+                        $n = $stdin.Read($buffer, 0, [Math]::Min($left, $buffer.Length))
+                        if ($n -le 0) { throw 'Incomplete PCAP upload' }
+                        $file.Write($buffer, 0, $n)
+                        $left -= $n
+                    }
+                } finally { $file.Dispose() }
+                [Console]::Write('P')
+                $line = ''
+                while (($ch = $stdin.ReadByte()) -ne 10) {
+                    if (($ch -ne 32 -and ($ch -lt 48 -or $ch -gt 57)) -or $line.Length -ge 26) { throw 'Replay cancelled' }
+                    $line += [char]$ch
+                }
+                $values = $line.Split(' ')
+                $budget = [long]$values[0]
+                $limit = [int]$values[1]
+                if ($limit -lt 1) { throw 'Invalid replay limit' }
+                """;
+            return WindowsJob(config.TcpreplayPath, args, prepare);
+        }
+
+        var setup = $$"""
+            umask 077
+            mkdir -p -- {{Quote(config.RemoteTempDirectory)}} || exit 1
+            path={{Quote(path)}}
+            (set -C; : > "$path") || exit 1
+            owned=1
+            head -c {{bytes}} > "$path" || exit 1
+            [ "$(wc -c < "$path")" -eq {{bytes}} ] || exit 1
+            printf P
+            IFS=' ' read -r budget limit || exit 1
+            [[ "$budget" =~ ^[0-9]+$ && "$limit" =~ ^[1-9][0-9]*$ ]] || exit 1
+            if ((budget > 0)); then
+                printf -v duration '%d.%03d' "$((budget/1000))" "$((budget%1000))"
+                timer=(timeout --signal=INT --kill-after=2 "$duration")
+            fi
+            """;
+        return LinuxJob("\"${timer[@]}\" " + Quote(config.TcpreplayPath) +
+                        $" --limit=\"$limit\" --intf1={Quote(config.TransmitInterface)} --pps={rate} \"$path\"", setup);
     }
 
-    public static string BuildCaptureStopCommand(PacketBenchConfig configuration, string pidPath) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? $"$capturePid=Get-Content -Raw {QuotePowerShell(pidPath)} -ErrorAction SilentlyContinue; if ($capturePid) {{ Stop-Process -Id $capturePid -Force -ErrorAction SilentlyContinue }}"
-            : $"if [ -f {QuoteBash(pidPath)} ]; then kill $(cat {QuoteBash(pidPath)}) 2>/dev/null || true; fi";
-
-    public static string BuildDeleteCommand(PacketBenchConfig configuration, params string[] paths) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? $"Remove-Item -Force -ErrorAction SilentlyContinue {string.Join(",", paths.Select(QuotePowerShell))}"
-            : $"rm -f {string.Join(" ", paths.Select(QuoteBash))}";
-
-    public static string QuoteBash(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
-
-    public static string QuotePowerShell(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
-
-    private static string BuildDumpcapArguments(PacketReaderConfig configuration, string capturePath)
+    private static string LinuxJob(string command, string prepare = "")
     {
-        var builder = new StringBuilder();
-        builder.Append("-i ").Append(Quote(configuration, configuration.CaptureInterface));
-        builder.Append(" -F pcap -w ").Append(Quote(configuration, capturePath));
-        if (configuration.CapturePacketCount is { } count)
-            builder.Append(" -c ").Append(count.ToString(CultureInfo.InvariantCulture));
-        if (configuration.CaptureDurationSeconds is { } seconds)
-            builder.Append(" -a duration:").Append(seconds.ToString(CultureInfo.InvariantCulture));
-        if (!string.IsNullOrWhiteSpace(configuration.BpfFilter))
-            builder.Append(" -f ").Append(Quote(configuration, configuration.BpfFilter));
-        return builder.ToString();
+        var script = $$"""
+            export LC_ALL=C
+            child=
+            watcher=
+            owned=
+            cleanup() {
+                if [[ -n "$watcher" ]]; then kill -TERM "$watcher" 2>/dev/null || :; fi
+                if [[ -n "$child" ]]; then
+                    kill -TERM "$child" 2>/dev/null || :
+                    wait "$child" 2>/dev/null || :
+                fi
+                if [[ -n "$owned" ]]; then rm -f -- "$path" || exit 1; fi
+            }
+            trap cleanup EXIT
+            trap 'exit 125' HUP INT TERM
+            {{prepare}}
+            {{command}} </dev/null &
+            child=$!
+            exec 3<&0
+            (IFS= read -r _ <&3; kill -TERM "$child" 2>/dev/null) &
+            watcher=$!
+            wait "$child"
+            status=$?
+            child=
+            exit "$status"
+            """;
+        return "bash -c " + Quote(script);
     }
 
-    private static string BuildLinuxCaptureStart(PacketReaderConfig configuration, string arguments, string pidPath, string outputPath, string errorPath) =>
-        $"mkdir -p {QuoteBash(configuration.RemoteTempDirectory)} && rm -f {QuoteBash(pidPath)} {QuoteBash(outputPath)} {QuoteBash(errorPath)} && nohup {QuoteBash(configuration.DumpcapPath)} {arguments} >{QuoteBash(outputPath)} 2>{QuoteBash(errorPath)} < /dev/null & echo $! > {QuoteBash(pidPath)}; for i in $(seq 1 {configuration.CommandTimeoutSeconds * 10}); do grep -q 'Capturing on' {QuoteBash(outputPath)} 2>/dev/null && exit 0; grep -q 'Capturing on' {QuoteBash(errorPath)} 2>/dev/null && exit 0; kill -0 $(cat {QuoteBash(pidPath)}) 2>/dev/null || {{ cat {QuoteBash(errorPath)} >&2; exit 1; }}; sleep 0.1; done; cat {QuoteBash(errorPath)} >&2; exit 124";
-
-    private static string BuildWindowsCaptureStart(PacketReaderConfig configuration, string arguments, string pidPath, string outputPath, string errorPath)
+    private static string WindowsJob(string program, string arguments, string prepare = "")
     {
-        var argumentList = arguments.Replace("'", "''", StringComparison.Ordinal);
-        return $"New-Item -ItemType Directory -Force {QuotePowerShell(configuration.RemoteTempDirectory)} | Out-Null; Remove-Item -Force -ErrorAction SilentlyContinue {QuotePowerShell(pidPath)}, {QuotePowerShell(outputPath)}, {QuotePowerShell(errorPath)}; $p=Start-Process -FilePath {QuotePowerShell(configuration.DumpcapPath)} -ArgumentList '{argumentList}' -RedirectStandardOutput {QuotePowerShell(outputPath)} -RedirectStandardError {QuotePowerShell(errorPath)} -PassThru; $p.Id | Set-Content {QuotePowerShell(pidPath)}; $deadline=(Get-Date).AddSeconds({configuration.CommandTimeoutSeconds}); while ((Get-Date) -lt $deadline) {{ if (Select-String -Path {QuotePowerShell(outputPath)},{QuotePowerShell(errorPath)} -Pattern 'Capturing on' -Quiet -ErrorAction SilentlyContinue) {{ exit 0 }}; if ($p.HasExited) {{ Get-Content -ErrorAction SilentlyContinue {QuotePowerShell(errorPath)}; exit 1 }}; Start-Sleep -Milliseconds 100 }}; Get-Content -ErrorAction SilentlyContinue {QuotePowerShell(errorPath)}; exit 124";
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            $stdin = [Console]::OpenStandardInput()
+            $budget = 0
+            $owned = $false
+            $p = $null
+            try {
+                {{prepare}}
+                $argsText = {{PowerShell(arguments)}}
+                if ($owned) { $argsText = "--limit=$limit " + $argsText }
+                if ($budget -gt 0) { $argsText = "--duration=$([Math]::Ceiling($budget / 1000)) " + $argsText }
+                $start = New-Object Diagnostics.ProcessStartInfo
+                $start.FileName = {{PowerShell(program)}}
+                $start.Arguments = $argsText
+                $start.UseShellExecute = $false
+                $start.RedirectStandardInput = $true
+                $p = [Diagnostics.Process]::Start($start)
+                $p.StandardInput.Close()
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                $stop = $stdin.ReadAsync((New-Object byte[] 1), 0, 1)
+                while (!$p.HasExited) {
+                    if ($stop.IsCompleted) { exit 125 }
+                    if ($budget -gt 0 -and $watch.ElapsedMilliseconds -ge $budget) { exit 124 }
+                    [void]$p.WaitForExit(20)
+                }
+                exit $p.ExitCode
+            } finally {
+                if ($p -and !$p.HasExited) { $p.Kill(); $p.WaitForExit() }
+                if ($p) { $p.Dispose() }
+                if ($owned) { [IO.File]::Delete($path) }
+            }
+            """;
+        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " +
+               Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
     }
 
-    private static string Quote(PacketReaderConfig configuration, string value) =>
-        configuration.OperatingSystem == PacketOperatingSystem.Windows
-            ? QuotePowerShell(value)
-            : QuoteBash(value);
+    private static string Quote(string text) => "'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+    private static string PowerShell(string text) => "'" + text.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    private static string WindowsArgument(string text) =>
+        "\"" + Regex.Replace(text, @"(\\*)(""|\z)", match =>
+            new string('\\', match.Groups[1].Length * 2) + (match.Groups[2].Length == 0 ? "" : "\\\"")) + "\"";
 }

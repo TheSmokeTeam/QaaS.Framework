@@ -65,7 +65,7 @@ public class PacketProtocolSelectionTests
                 Packet = new PacketMetadata
                 {
                     TimestampUtc = timestamp,
-                    OriginalLength = 5
+                    OriginalLength = 3
                 }
             }
         };
@@ -76,7 +76,7 @@ public class PacketProtocolSelectionTests
         Assert.That(result.Body, Is.EqualTo(new byte[] { 1, 2, 3 }));
         Assert.That(result.Timestamp, Is.EqualTo(timestamp).Within(TimeSpan.FromMicroseconds(1)));
         Assert.That(result.MetaData?.Packet?.CapturedLength, Is.EqualTo(3));
-        Assert.That(result.MetaData?.Packet?.OriginalLength, Is.EqualTo(5));
+        Assert.That(result.MetaData?.Packet?.OriginalLength, Is.EqualTo(3));
         Assert.That(result.MetaData?.Packet?.SequenceIndex, Is.EqualTo(0));
     }
 
@@ -94,14 +94,55 @@ public class PacketProtocolSelectionTests
         };
         var windows = linux with { OperatingSystem = PacketOperatingSystem.Windows };
 
-        var linuxCommand = PacketProtocolSupport.BuildCaptureStartCommand(linux, "/tmp/capture.pcap", "/tmp/capture.pid", "/tmp/capture.out", "/tmp/capture.err");
-        var windowsCommand = PacketProtocolSupport.BuildCaptureStartCommand(windows, "C:\\capture.pcap", "C:\\capture.pid", "C:\\capture.out", "C:\\capture.err");
+        var linuxCommand = PacketProtocolSupport.CaptureCommand(linux);
+        var windowsCommand = PacketProtocolSupport.CaptureCommand(windows);
+        var script = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(windowsCommand.Split(' ').Last()));
+        Assert.That(linuxCommand, Does.Contain("-F pcap -w -"));
+        Assert.That(linuxCommand, Does.Contain("tcp port 80"));
+        Assert.That(linuxCommand, Does.Not.Contain("Capturing on"));
+        Assert.That(script, Does.Contain("tcp port 80"));
+        Assert.That(script, Does.Contain("eth 0"));
+        Assert.That(script, Does.Not.Contain("Capturing on"));
+        Assert.That(script, Does.Contain("HasExited"));
+    }
 
-        Assert.That(linuxCommand, Does.Contain("Capturing on"));
-        Assert.That(linuxCommand, Does.Contain("-f 'tcp port 80'"));
-        Assert.That(windowsCommand, Does.Contain("Start-Process"));
-        Assert.That(windowsCommand, Does.Contain("Capturing on"));
-        Assert.That(PacketProtocolSupport.BuildEnsureDirectoryCommand(windows), Does.Contain("New-Item"));
+    [Test]
+    public void TimedReplay_UsesAnOrderlyPacketLimitBeforeTheDeadline()
+    {
+        var config = new PacketSenderConfig { ReplayRatePacketsPerSecond = 10, ReplayDurationSeconds = 3 };
+        var linux = PacketProtocolSupport.ReplayCommand(config, 123);
+        var windows = PacketProtocolSupport.ReplayCommand(config with { OperatingSystem = PacketOperatingSystem.Windows }, 123);
+        var powershell = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(windows.Split(' ').Last()));
+        Assert.That(linux, Does.Contain("--limit="));
+        Assert.That(powershell, Does.Contain("--limit="));
+    }
+
+    [Test]
+    public void Sender_RateIsRequiredInSchemaAndRuntimeWhileToolPathsHaveDefaults()
+    {
+        var config = new PacketSenderConfig
+        {
+            Host = "bench",
+            HostKeySha256 = "SHA256:" + new string('a', 43),
+            Username = "qaas",
+            Password = "secret",
+            TransmitInterface = "eth0"
+        };
+        var errors = new List<ValidationResult>();
+        Assert.That(Validator.TryValidateObject(config, new ValidationContext(config), errors, true), Is.False);
+        Assert.That(errors.SelectMany(error => error.MemberNames),
+            Is.EquivalentTo(new[] { nameof(config.ReplayRatePacketsPerSecond) }));
+        Assert.That(typeof(PacketSenderConfig).GetProperty(nameof(config.ReplayRatePacketsPerSecond))!
+            .IsDefined(typeof(RequiredAttribute), true), Is.True);
+        foreach (var name in new[] { nameof(config.RemoteTempDirectory), nameof(config.DumpcapPath), nameof(config.TcpreplayPath) })
+            Assert.That(typeof(PacketSenderConfig).GetProperty(name)!.IsDefined(typeof(RequiredAttribute), true), Is.False);
+    }
+
+    [Test]
+    public void Sender_ExposesValidatedReplayLimitsAndHostKey()
+    {
+        foreach (var name in new[] { "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs", "HostKeySha256" })
+            Assert.That(typeof(PacketSenderConfig).GetProperty(name), Is.Not.Null, name);
     }
 
     [Test]
@@ -110,6 +151,7 @@ public class PacketProtocolSelectionTests
         var configuration = new PacketReaderConfig
         {
             Host = "bench",
+            HostKeySha256 = "SHA256:" + new string('a', 43),
             Username = "qaas",
             CaptureInterface = "eth0"
         };
@@ -126,22 +168,36 @@ public class PacketProtocolSelectionTests
         Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("Password"));
     }
 
+    [TestCase("Successful packets: 4\nFailed packets: 0\nTruncated packets: 0", 4, false, 4)]
+    [TestCase("Successful packets: 2\nFailed packets: 0\nTruncated packets: 0", 4, true, 2)]
+    public void Replay_ReportsOnlyConfirmedFrames(string output, int expected, bool timed, int sent) =>
+        Assert.That(PacketSenderProtocol.ConfirmedCount(output, expected, timed), Is.EqualTo(sent));
+
+    [TestCase("")]
+    [TestCase("Successful packets: 2\nFailed packets: 1\nTruncated packets: 0")]
+    [TestCase("Successful packets: 3\nFailed packets: 0\nTruncated packets: 1")]
+    [TestCase("Successful packets: 2\nFailed packets: 0\nTruncated packets: 0")]
+    public void Replay_RejectsUnconfirmedOrFailedFrames(string output) =>
+        Assert.Throws<IOException>(() => PacketSenderProtocol.ConfirmedCount(output, 3, false));
+
     [Test]
-    public void WindowsStopCommand_DoesNotAssignPowerShellPidVariable()
+    public void Replay_RejectsNegativeLimitsAndInvalidFingerprint()
     {
-        var configuration = new PacketReaderConfig
+        var config = new PacketSenderConfig
         {
-            OperatingSystem = PacketOperatingSystem.Windows,
-            Host = "bench",
-            Username = "qaas",
-            Password = "secret",
-            CaptureInterface = "Ethernet",
-            CapturePacketCount = 1
+            Host = "host",
+            Username = "user",
+            Password = "password",
+            HostKeySha256 = "invalid",
+            ReplayPacketCount = 0,
+            ReplayDurationSeconds = -1,
+            BurstPauseMs = -1,
+            ReplayRatePacketsPerSecond = 1,
+            TransmitInterface = "nic"
         };
-
-        var command = PacketProtocolSupport.BuildCaptureStopCommand(configuration, "C:\\capture.pid");
-
-        Assert.That(command, Does.Contain("$capturePid"));
-        Assert.That(command, Does.Not.Contain("$pid="));
+        var errors = new List<ValidationResult>();
+        Assert.That(Validator.TryValidateObject(config, new ValidationContext(config), errors, true), Is.False);
+        Assert.That(errors.SelectMany(e => e.MemberNames), Is.EquivalentTo(new[]
+            { "HostKeySha256", "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs" }));
     }
 }
