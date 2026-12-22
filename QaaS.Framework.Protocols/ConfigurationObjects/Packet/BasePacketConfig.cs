@@ -32,7 +32,7 @@ public abstract record BasePacketConfig
      Description("Operating system of the machine running the packet tools. Defaults to Linux")]
     public PacketOperatingSystem OperatingSystem { get; set; } = PacketOperatingSystem.Linux;
 
-    // A paired startup waits for both command timeouts in one signed millisecond interval.
-    [Range(1, int.MaxValue / 1000 / 2), DefaultValue(30), Description("Timeout in seconds for SSH setup and tool startup")]
+    // SSH and process wait timeouts must fit in a signed millisecond interval.
+    [Range(1, int.MaxValue / 1000), DefaultValue(30), Description("Timeout in seconds for SSH setup and tool startup")]
     public int CommandTimeoutSeconds { get; set; } = 30;
 }

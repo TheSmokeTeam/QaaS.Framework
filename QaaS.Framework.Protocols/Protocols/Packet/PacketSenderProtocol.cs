@@ -23,12 +23,13 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     private TimeSpan Remaining => configuration.ReplayDurationSeconds is { } seconds
         ? TimeSpan.FromSeconds(seconds) - _replay.Elapsed : TimeSpan.MaxValue;
 
-    /// <summary>Limits source selection by the packet count and the number of packets that fit in the replay duration.</summary>
+    /// <summary>Limits source selection by packet count and, with a fixed rate, by replay duration.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public static long? GetReplayLimit(PacketSenderConfig config)
     {
-        if (config.ReplayDurationSeconds is not { } seconds) return config.ReplayPacketCount;
-        var timed = (long)seconds * config.ReplayRatePacketsPerSecond;
+        if (config.ReplayDurationSeconds is not { } seconds || config.ReplayRatePacketsPerSecond is not { } rate)
+            return config.ReplayPacketCount;
+        var timed = (long)seconds * rate;
         return config.ReplayPacketCount is { } count ? Math.Min(count, timed) : timed;
     }
 
@@ -72,7 +73,8 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         if (ReplayComplete) return [];
 
         using var pcap = new MemoryStream();
-        PacketPcapCodec.Write(pcap, data);
+        var replayOffsets = configuration.ReplayRatePacketsPerSecond == null ? new List<TimeSpan>(data.Count) : null;
+        PacketPcapCodec.Write(pcap, data, replayOffsets);
         var script = PacketProtocolSupport.ReplayCommand(configuration, pcap.Length);
         using var command = new PacketCommand(client, script, logger);
         var timeout = _replay.IsRunning && Remaining < SetupTimeout ? Remaining : SetupTimeout;
@@ -88,7 +90,7 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         cancellationToken.ThrowIfCancellationRequested();
         if (ReplayComplete) return [];
 
-        var count = Replay(command, data.Count, cancellationToken);
+        var count = Replay(command, data.Count, replayOffsets, cancellationToken);
         var confirmationTime = DateTime.UtcNow;
         return data.Take(count).Select(item => item.CloneDetailed(confirmationTime)).ToArray();
     }
@@ -109,13 +111,25 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
             token.ThrowIfCancellationRequested();
     }
 
-    private int Replay(PacketCommand command, int frameCount, CancellationToken cancellationToken)
+    private int Replay(PacketCommand command, int frameCount, List<TimeSpan>? replayOffsets, CancellationToken cancellationToken)
     {
         var remaining = Remaining;
         if (remaining <= TimeSpan.Zero) return 0;
         var budget = configuration.ReplayDurationSeconds.HasValue ? (long)Math.Ceiling(remaining.TotalMilliseconds) : 0;
-        var limit = (int)Math.Min(frameCount, Math.Ceiling(remaining.TotalSeconds * configuration.ReplayRatePacketsPerSecond));
-        var expected = TimeSpan.FromSeconds((double)limit / configuration.ReplayRatePacketsPerSecond);
+        int limit;
+        TimeSpan expected;
+        if (configuration.ReplayRatePacketsPerSecond is { } rate)
+        {
+            limit = (int)Math.Min(frameCount, Math.Ceiling(remaining.TotalSeconds * rate));
+            expected = TimeSpan.FromSeconds((double)limit / rate);
+        }
+        else
+        {
+            var offsets = replayOffsets!;
+            limit = offsets.FindIndex(offset => offset >= remaining);
+            if (limit < 0) limit = frameCount;
+            expected = offsets[limit - 1];
+        }
         if (!_replay.IsRunning) _replay.Start();
         command.Input.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"{budget} {limit}\n")));
         command.Input.Flush();

@@ -59,15 +59,20 @@ internal static class PacketProtocolSupport
     internal static string ReplayCommand(PacketSenderConfig config, long bytes)
     {
         var filename = $"qaas-replay-{Guid.NewGuid():N}.pcap";
-        var path = config.RemoteTempDirectory.TrimEnd('/', '\\') + "/" + filename;
-        var rate = config.ReplayRatePacketsPerSecond.ToString(CultureInfo.InvariantCulture);
+        var rate = config.ReplayRatePacketsPerSecond is { } pps
+            ? $" --pps={pps.ToString(CultureInfo.InvariantCulture)}"
+            : string.Empty;
         var shutdown = config.CommandTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
         if (config.OperatingSystem == PacketOperatingSystem.Windows)
         {
-            var args = $"--intf1={WindowsArgument(config.TransmitInterface)} --pps={rate} {WindowsArgument(path)}";
+            var args = $"--intf1={WindowsArgument(config.TransmitInterface)}{rate}";
+            var directory = config.RemoteTempDirectory is { } configuredDirectory
+                ? PowerShell(configuredDirectory)
+                : "[IO.Path]::GetTempPath()";
             var prepare = $$"""
-                $path = {{PowerShell(path)}}
-                [IO.Directory]::CreateDirectory({{PowerShell(config.RemoteTempDirectory)}}) | Out-Null
+                $directory = {{directory}}
+                $path = [IO.Path]::Combine($directory, {{PowerShell(filename)}})
+                [IO.Directory]::CreateDirectory($directory) | Out-Null
                 $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
                 $owned = $true
                 try {
@@ -94,9 +99,11 @@ internal static class PacketProtocolSupport
             return WindowsJob(config.TcpreplayPath, args, prepare);
         }
 
+        var tempDirectory = config.RemoteTempDirectory ?? "/tmp/qaas";
+        var path = tempDirectory.TrimEnd('/') + "/" + filename;
         var setup = $$"""
             umask 077
-            mkdir -p -- {{Quote(config.RemoteTempDirectory)}} || exit 1
+            mkdir -p -- {{Quote(tempDirectory)}} || exit 1
             path={{Quote(path)}}
             (set -C; : > "$path") || exit 1
             owned=1
@@ -111,7 +118,7 @@ internal static class PacketProtocolSupport
             fi
             """;
         return LinuxJob("\"${timer[@]}\" " + Quote(config.TcpreplayPath) +
-                        $" --limit=\"$limit\" --intf1={Quote(config.TransmitInterface)} --pps={rate} \"$path\"", setup);
+                        $" --limit=\"$limit\" --intf1={Quote(config.TransmitInterface)}{rate} \"$path\"", setup);
     }
 
     private static string LinuxJob(string command, string prepare = "")
@@ -157,7 +164,7 @@ internal static class PacketProtocolSupport
             try {
                 {{prepare}}
                 $argsText = {{PowerShell(arguments)}}
-                if ($owned) { $argsText = "--limit=$limit " + $argsText }
+                if ($owned) { $argsText = "--limit=$limit " + $argsText + ' "' + $path + '"' }
                 if ($budget -gt 0) { $argsText = "--duration=$([Math]::Ceiling($budget / 1000)) " + $argsText }
                 $start = New-Object Diagnostics.ProcessStartInfo
                 $start.FileName = {{PowerShell(program)}}

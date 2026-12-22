@@ -148,6 +148,31 @@ public class PacketProtocolSelectionTests
         Assert.That(PacketSenderProtocol.GetReplayLimit(config), Is.EqualTo(expected));
     }
 
+    [TestCase(null)]
+    [TestCase(5)]
+    public void RecordedTimingUsesThePacketCapWithoutAssumingAFixedRate(int? count)
+    {
+        var config = new PacketSenderConfig { ReplayPacketCount = count, ReplayDurationSeconds = 2 };
+        Assert.That(PacketSenderProtocol.GetReplayLimit(config), Is.EqualTo(count));
+    }
+
+    [Test]
+    public void ReplayOffsetsFollowEmittedTimestampsWithoutGoingBackwards()
+    {
+        var first = DateTime.UnixEpoch.AddDays(1);
+        var data = new int?[] { null, 0, 750, 250, 1250, null }.Select(ms => new Data<object>
+        {
+            Body = new byte[] { 1 },
+            MetaData = new MetaData { Packet = new PacketMetadata { TimestampUtc = ms is { } value ? first.AddMilliseconds(value) : null } }
+        }).ToArray();
+        using var stream = new MemoryStream();
+        var offsets = new List<TimeSpan>();
+
+        PacketPcapCodec.Write(stream, data, offsets);
+
+        Assert.That(offsets, Is.EqualTo(new[] { 0, 0, 750, 750, 1250, 1250 }.Select(ms => TimeSpan.FromMilliseconds(ms))));
+    }
+
     [Test]
     public void TimedReplay_UsesAnOrderlyPacketLimitBeforeTheDeadline()
     {
@@ -160,7 +185,7 @@ public class PacketProtocolSelectionTests
     }
 
     [Test]
-    public void Sender_RateIsRequiredInSchemaAndRuntimeWhileToolPathsHaveDefaults()
+    public void Sender_UsesRecordedTimingAndDefaultToolPathsWhenOmitted()
     {
         var config = new PacketSenderConfig
         {
@@ -170,17 +195,24 @@ public class PacketProtocolSelectionTests
             TransmitInterface = "eth0"
         };
         var errors = new List<ValidationResult>();
-        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.False);
-        Assert.That(errors.SelectMany(error => error.MemberNames),
-            Is.EquivalentTo(new[] { nameof(config.ReplayRatePacketsPerSecond) }));
-        Assert.That(typeof(PacketSenderConfig).GetProperty(nameof(config.ReplayRatePacketsPerSecond))!
-            .IsDefined(typeof(RequiredAttribute), true), Is.True);
+        Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.True);
+        Assert.That(errors, Is.Empty);
         foreach (var name in new[] { nameof(config.RemoteTempDirectory), nameof(config.TcpreplayPath) })
             Assert.That(typeof(PacketSenderConfig).GetProperty(name)!.IsDefined(typeof(RequiredAttribute), true), Is.False);
+        var linux = PacketProtocolSupport.ReplayCommand(config, 123);
+        Assert.That(linux, Does.Not.Contain("--pps"));
+        Assert.That(linux, Does.Contain("/tmp/qaas"));
+        var windowsCommand = PacketProtocolSupport.ReplayCommand(
+            config with { OperatingSystem = PacketOperatingSystem.Windows }, 123);
+        var script = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(windowsCommand.Split(' ').Last()));
+        Assert.That(script, Does.Not.Contain("--pps"));
+        Assert.That(script, Does.Contain("[IO.Path]::GetTempPath()"));
     }
 
     [TestCase(0, false)]
     [TestCase(301, true)]
+    [TestCase(int.MaxValue / 1000, true)]
+    [TestCase(int.MaxValue / 1000 + 1, false)]
     [TestCase(int.MaxValue, false)]
     public void CommandTimeout_AllowsLongSetupsWithinTimerLimits(int seconds, bool valid)
     {
@@ -279,12 +311,12 @@ public class PacketProtocolSelectionTests
             ReplayPacketCount = 0,
             ReplayDurationSeconds = -1,
             BurstPauseMs = -1,
-            ReplayRatePacketsPerSecond = 1,
+            ReplayRatePacketsPerSecond = -1,
             TransmitInterface = "nic"
         };
         var errors = new List<ValidationResult>();
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, errors), Is.False);
         Assert.That(errors.SelectMany(e => e.MemberNames), Is.EquivalentTo(new[]
-            { "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs" }));
+            { "ReplayPacketCount", "ReplayDurationSeconds", "BurstPauseMs", "ReplayRatePacketsPerSecond" }));
     }
 }

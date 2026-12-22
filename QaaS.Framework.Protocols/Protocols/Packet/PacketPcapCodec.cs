@@ -22,7 +22,7 @@ public static class PacketPcapCodec
         return stream.ToArray();
     }
 
-    internal static void Write(Stream stream, IReadOnlyList<Data<object>> data)
+    internal static void Write(Stream stream, IReadOnlyList<Data<object>> data, List<TimeSpan>? replayOffsets = null)
     {
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
         var nano = data.Any(item => item.MetaData?.Packet?.ProtocolMetadata?.ContainsKey("timestamp_nanoseconds") == true);
@@ -32,6 +32,10 @@ public static class PacketPcapCodec
         writer.Write(0L);
         writer.Write(Math.Max(65535, data.Max(item => (item.Body as byte[])?.Length ?? 0)));
         writer.Write(1u);
+        long? firstTimestamp = null;
+        long latestTimestamp = 0;
+        var fallbackTimestamp = data.Select(item => item.MetaData?.Packet?.TimestampUtc)
+            .FirstOrDefault(timestamp => timestamp.HasValue) ?? DateTime.UtcNow;
         foreach (var item in data)
         {
             if (item.Body is not byte[] { Length: > 0 } body)
@@ -42,13 +46,24 @@ public static class PacketPcapCodec
                 throw new InvalidDataException("Packet replay requires a complete frame with matching captured and original lengths.");
             if (packet?.LinkType is not (null or "Ethernet" or "1"))
                 throw new InvalidDataException($"Cannot replay {packet.LinkType} as Ethernet.");
-            var utc = (packet?.TimestampUtc ?? DateTime.UtcNow).ToUniversalTime();
+            var utc = (packet?.TimestampUtc ?? fallbackTimestamp).ToUniversalTime();
+            fallbackTimestamp = utc;
             var ns = (uint)((utc.Ticks % TimeSpan.TicksPerSecond) * 100);
             if (packet?.ProtocolMetadata?.TryGetValue("timestamp_nanoseconds", out var exact) == true &&
                 (!uint.TryParse(exact, NumberStyles.None, CultureInfo.InvariantCulture, out ns) || ns >= 1_000_000_000))
                 throw new InvalidDataException("Invalid packet timestamp fraction.");
-            writer.Write(checked((uint)new DateTimeOffset(utc).ToUnixTimeSeconds()));
-            writer.Write(nano ? ns : ns / 1000);
+            var seconds = checked((uint)new DateTimeOffset(utc).ToUnixTimeSeconds());
+            var fraction = nano ? ns : ns / 1000;
+            writer.Write(seconds);
+            writer.Write(fraction);
+            if (replayOffsets != null)
+            {
+                var timestamp = seconds * 1_000_000_000L + (nano ? fraction : fraction * 1000);
+                firstTimestamp ??= timestamp;
+                latestTimestamp = Math.Max(latestTimestamp, timestamp);
+                var elapsed = latestTimestamp - firstTimestamp.Value;
+                replayOffsets.Add(TimeSpan.FromTicks((elapsed + 99) / 100));
+            }
             writer.Write(body.Length);
             writer.Write(body.Length);
             writer.Write(body);
