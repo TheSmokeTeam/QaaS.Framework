@@ -35,8 +35,7 @@ public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogg
         try
         {
             _command = new PacketCommand(_client, PacketProtocolSupport.CaptureCommand(configuration), logger);
-            _command.AwaitOutput(_header.Length, TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds), cancellationToken);
-            _command.Output.ReadExactly(_header);
+            _command.ReadStartup(_header, TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds), cancellationToken);
             using var header = new MemoryStream(_header, writable: false);
             _ = PacketPcapCodec.Read(header).Any();
         }

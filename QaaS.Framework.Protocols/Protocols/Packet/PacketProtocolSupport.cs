@@ -24,7 +24,7 @@ internal static class PacketProtocolSupport
         var timeout = TimeSpan.FromSeconds(config.CommandTimeoutSeconds);
         var client = new SshClient(new ConnectionInfo(config.Host, config.Port, config.Username, auth.ToArray())
         { Timeout = timeout })
-        { KeepAliveInterval = TimeSpan.FromSeconds(10) };
+        { KeepAliveInterval = timeout };
         try
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -61,6 +61,7 @@ internal static class PacketProtocolSupport
         var filename = $"qaas-replay-{Guid.NewGuid():N}.pcap";
         var path = config.RemoteTempDirectory.TrimEnd('/', '\\') + "/" + filename;
         var rate = config.ReplayRatePacketsPerSecond.ToString(CultureInfo.InvariantCulture);
+        var shutdown = config.CommandTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
         if (config.OperatingSystem == PacketOperatingSystem.Windows)
         {
             var args = $"--intf1={WindowsArgument(config.TransmitInterface)} --pps={rate} {WindowsArgument(path)}";
@@ -106,7 +107,7 @@ internal static class PacketProtocolSupport
             [[ "$budget" =~ ^[0-9]+$ && "$limit" =~ ^[1-9][0-9]*$ ]] || exit 1
             if ((budget > 0)); then
                 printf -v duration '%d.%03d' "$((budget/1000))" "$((budget%1000))"
-                timer=(timeout --signal=INT --kill-after=2 "$duration")
+                timer=(timeout --signal=INT --kill-after={{shutdown}} "$duration")
             fi
             """;
         return LinuxJob("\"${timer[@]}\" " + Quote(config.TcpreplayPath) +
@@ -152,6 +153,7 @@ internal static class PacketProtocolSupport
             $budget = 0
             $owned = $false
             $p = $null
+            $exitEvent = $null
             try {
                 {{prepare}}
                 $argsText = {{PowerShell(arguments)}}
@@ -166,14 +168,31 @@ internal static class PacketProtocolSupport
                 $p.StandardInput.Close()
                 $watch = [Diagnostics.Stopwatch]::StartNew()
                 $stop = $stdin.ReadAsync((New-Object byte[] 1), 0, 1)
-                while (!$p.HasExited) {
-                    if ($stop.IsCompleted) { exit 125 }
-                    if ($budget -gt 0 -and $watch.ElapsedMilliseconds -ge $budget) { exit 124 }
-                    [void]$p.WaitForExit(20)
+                $taskWaitHandle = [IAsyncResult].GetProperty('AsyncWaitHandle')
+                if ($p.PSObject.Methods['WaitForExitAsync']) {
+                    $exitTask = $p.WaitForExitAsync()
+                    $exitHandle = $taskWaitHandle.GetValue($exitTask)
+                } else {
+                    # Windows PowerShell uses .NET Framework, where the process handle signals exit.
+                    $exitEvent = New-Object Threading.ManualResetEvent($false)
+                    $exitEvent.SafeWaitHandle = New-Object Microsoft.Win32.SafeHandles.SafeWaitHandle($p.Handle, $false)
+                    $exitHandle = $exitEvent
                 }
-                exit $p.ExitCode
+                $signals = [Threading.WaitHandle[]]@($exitHandle, $taskWaitHandle.GetValue($stop))
+                while ($true) {
+                    $wait = -1
+                    if ($budget -gt 0) {
+                        $remaining = $budget - $watch.ElapsedMilliseconds
+                        if ($remaining -le 0) { exit 124 }
+                        $wait = [int][Math]::Min($remaining, [int]::MaxValue)
+                    }
+                    $signal = [Threading.WaitHandle]::WaitAny($signals, $wait)
+                    if ($signal -eq 0) { exit $p.ExitCode }
+                    if ($signal -eq 1) { exit 125 }
+                }
             } finally {
                 if ($p -and !$p.HasExited) { $p.Kill(); $p.WaitForExit() }
+                if ($exitEvent) { $exitEvent.Dispose() }
                 if ($p) { $p.Dispose() }
                 if ($owned) { [IO.File]::Delete($path) }
             }

@@ -9,7 +9,7 @@ internal sealed class PacketCommand : IDisposable
 {
     private readonly SshClient _client;
     private readonly SshCommand _command;
-    private readonly IAsyncResult _execution;
+    private readonly Task _execution;
     private readonly ILogger _logger;
     internal Stream Input { get; }
     internal Stream Output => _command.OutputStream;
@@ -22,7 +22,7 @@ internal sealed class PacketCommand : IDisposable
         _command = client.CreateCommand(script);
         try
         {
-            _execution = _command.BeginExecute();
+            _execution = _command.ExecuteAsync();
             Input = _command.CreateInputStream();
         }
         catch
@@ -34,12 +34,13 @@ internal sealed class PacketCommand : IDisposable
 
     internal void Upload(Stream pcap, TimeSpan timeout, CancellationToken token)
     {
+        var response = new byte[1];
         void Write()
         {
             pcap.Position = 0;
             pcap.CopyTo(Input);
             Input.Flush();
-            AwaitOutput(1, timeout, token);
+            ReadStartup(response, timeout, token);
         }
 
         void Interrupt()
@@ -49,7 +50,7 @@ internal sealed class PacketCommand : IDisposable
         }
 
         Stage(Write, Interrupt, timeout, token);
-        if (Output.ReadByte() != 'P' || !Active)
+        if (response[0] != 'P' || !Active)
             throw new IOException("tcpreplay staging failed before dispatch.");
     }
 
@@ -77,38 +78,37 @@ internal sealed class PacketCommand : IDisposable
         }
     }
 
-    internal void AwaitOutput(int bytes, TimeSpan timeout, CancellationToken token)
+    internal void ReadStartup(byte[] buffer, TimeSpan timeout, CancellationToken token)
     {
-        var timer = Stopwatch.StartNew();
-        while (Output.Length < bytes)
-        {
-            token.ThrowIfCancellationRequested();
-            if (_execution.IsCompleted)
-            {
-                _command.EndExecute(_execution);
-                throw new IOException($"Packet tool exited before startup (status {_command.ExitStatus}). {_command.Error}");
-            }
-            if (timer.Elapsed >= timeout) throw new TimeoutException("Timed out waiting for packet tool startup.");
-            _execution.AsyncWaitHandle.WaitOne(10);
-        }
+        // Closing the SSH command also closes its output stream, releasing the pending read.
+        var read = Output.ReadAtLeastAsync(buffer, buffer.Length, false, token).AsTask();
+        if (read.WaitAsync(timeout, token).GetAwaiter().GetResult() == buffer.Length)
+            return;
+
+        _execution.GetAwaiter().GetResult();
+        throw new IOException($"Packet tool exited before startup (status {_command.ExitStatus}). {_command.Error}");
     }
 
     internal (string Output, string Error, int Status) Finish(TimeSpan timeout, CancellationToken token,
         Stream? capture = null)
     {
         var timer = Stopwatch.StartNew();
+        var completed = ((IAsyncResult)_execution).AsyncWaitHandle;
+        WaitHandle[] signals = [completed, token.WaitHandle];
         while (!_execution.IsCompleted)
         {
             token.ThrowIfCancellationRequested();
-            if (timer.Elapsed >= timeout) throw new TimeoutException("Packet tool exceeded its execution timeout.");
-            _execution.AsyncWaitHandle.WaitOne(20);
+            var remaining = timeout - timer.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                throw new TimeoutException("Packet tool exceeded its execution timeout.");
+            WaitHandle.WaitAny(signals, (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds)));
         }
         token.ThrowIfCancellationRequested();
+        _execution.GetAwaiter().GetResult();
         if (capture != null) Output.CopyTo(capture);
-        var output = _command.EndExecute(_execution);
         if (_command.ExitStatus is not { } status)
             throw new IOException($"SSH channel closed without packet tool exit status. {_command.Error}");
-        return (output, _command.Error, status);
+        return (_command.Result, _command.Error, status);
     }
 
     public void Dispose()
@@ -117,7 +117,7 @@ internal sealed class PacketCommand : IDisposable
         {
             // EOF lets both shells terminate only their own child and remove staged replay data.
             Input.Dispose();
-            if (!_execution.IsCompleted && !_execution.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(3)))
+            if (!_execution.IsCompleted && !((IAsyncResult)_execution).AsyncWaitHandle.WaitOne(_client.ConnectionInfo.Timeout))
                 _command.CancelAsync();
         }
         catch (Exception ex)
