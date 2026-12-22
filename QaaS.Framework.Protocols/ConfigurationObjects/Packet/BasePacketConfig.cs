@@ -17,15 +17,16 @@ public abstract record BasePacketConfig
     [Required, Description("SSH username")]
     public string Username { get; set; } = string.Empty;
 
-    [RequiredIfAny(nameof(PrivateKeyPath), [null]), DefaultValue(null),
+    [RequiredIfAny(nameof(PrivateKeyPath), [null]), MinLength(1), RegularExpression(@"(?s).*\S.*"), DefaultValue(null),
      Description("SSH password, required when PrivateKeyPath is omitted")]
-    public string? Password { get; set => field = string.IsNullOrWhiteSpace(value) ? null : value; }
+    public string? Password { get; set; }
 
-    [Description("Path to the SSH private key on the Runner"), DefaultValue(null)]
-    public string? PrivateKeyPath { get; set => field = string.IsNullOrWhiteSpace(value) ? null : value; }
+    [Description("Path to the SSH private key on the Runner"), MinLength(1), RegularExpression(@"(?s).*\S.*"),
+     DefaultValue(null)]
+    public string? PrivateKeyPath { get; set; }
 
     [NullIfAny(nameof(PrivateKeyPath), [null]), Description("SSH private key passphrase"), DefaultValue(null)]
-    public string? PrivateKeyPassphrase { get; set => field = string.IsNullOrWhiteSpace(value) ? null : value; }
+    public string? PrivateKeyPassphrase { get; set; }
 
     [EnumDataType(typeof(PacketOperatingSystem)), DefaultValue(PacketOperatingSystem.Linux),
      Description("Operating system of the machine running the packet tools. Defaults to Linux")]

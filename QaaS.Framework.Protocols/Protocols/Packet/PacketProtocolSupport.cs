@@ -15,7 +15,7 @@ internal static class PacketProtocolSupport
             auth.Add(new PasswordAuthenticationMethod(config.Username, config.Password));
         if (!string.IsNullOrWhiteSpace(config.PrivateKeyPath))
         {
-            var key = string.IsNullOrEmpty(config.PrivateKeyPassphrase)
+            var key = string.IsNullOrWhiteSpace(config.PrivateKeyPassphrase)
                 ? new PrivateKeyFile(config.PrivateKeyPath)
                 : new PrivateKeyFile(config.PrivateKeyPath, config.PrivateKeyPassphrase);
             auth.Add(new PrivateKeyAuthenticationMethod(config.Username, key));

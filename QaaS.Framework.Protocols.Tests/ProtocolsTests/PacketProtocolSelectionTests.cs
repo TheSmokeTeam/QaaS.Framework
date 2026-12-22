@@ -202,6 +202,9 @@ public class PacketProtocolSelectionTests
     [TestCase("password", null, "passphrase", false)]
     [TestCase(" ", null, null, false)]
     [TestCase(null, " ", null, false)]
+    [TestCase("", null, null, false)]
+    [TestCase(null, "", null, false)]
+    [TestCase("password", " ", null, false)]
     public void Reader_ValidatesAuthenticationWithAttributes(string? password, string? key, string? passphrase, bool valid)
     {
         var config = new PacketReaderConfig
