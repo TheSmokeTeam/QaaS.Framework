@@ -90,12 +90,8 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         if (ReplayComplete) return [];
 
         var count = Replay(command, data.Count, cancellationToken);
-        return data.Take(count).Select(item => new DetailedData<object>
-        {
-            Body = item.Body,
-            MetaData = item.MetaData,
-            Timestamp = item.MetaData?.Packet?.TimestampUtc
-        }).ToArray();
+        var confirmationTime = DateTime.UtcNow;
+        return data.Take(count).Select(item => item.CloneDetailed(confirmationTime)).ToArray();
     }
 
     private void WaitForNextBurst(CancellationToken token)
