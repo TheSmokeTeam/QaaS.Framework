@@ -14,9 +14,6 @@ public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogg
     private PacketCommand? _command;
     private readonly byte[] _header = new byte[24];
 
-    /// <summary>Indicates that the capture process is still running.</summary>
-    public bool IsCapturing => _command?.Active == true;
-
     /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public SerializationType? GetSerializationType() => null;

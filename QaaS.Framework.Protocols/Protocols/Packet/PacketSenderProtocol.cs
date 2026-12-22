@@ -54,12 +54,12 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     /// <summary>Stages a burst and returns the confirmed replayed frames.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend) =>
-        SendChunk(chunkDataToSend, null, CancellationToken.None);
+        SendChunk(chunkDataToSend, CancellationToken.None);
 
-    /// <summary>Stages one PCAP and invokes the readiness callback immediately before first dispatch.</summary>
+    /// <summary>Stages and replays a packet burst with cancellation support.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public IReadOnlyList<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend,
-        Action? beforeFirstReplay, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         var client = _client ?? throw new InvalidOperationException("Packet sender is not connected.");
         cancellationToken.ThrowIfCancellationRequested();
@@ -85,7 +85,6 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
             return [];
         }
 
-        if (!_replay.IsRunning) beforeFirstReplay?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
         if (ReplayComplete) return [];
 
