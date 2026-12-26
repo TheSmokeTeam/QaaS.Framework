@@ -1,62 +1,33 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
-using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
-internal static class PacketProtocolSupport
+/// <summary>Launch command and optional length-delimited UTF-8 settings written before binary stdin.</summary>
+internal sealed record PacketToolCommand(string Command, byte[] Settings)
 {
-    internal static SshClient Connect(BasePacketConfig config)
-    {
-        var auth = new List<AuthenticationMethod>();
-        if (!string.IsNullOrWhiteSpace(config.Password))
-            auth.Add(new PasswordAuthenticationMethod(config.Username, config.Password));
-        if (!string.IsNullOrWhiteSpace(config.PrivateKeyPath))
-        {
-            var key = string.IsNullOrWhiteSpace(config.PrivateKeyPassphrase)
-                ? new PrivateKeyFile(config.PrivateKeyPath)
-                : new PrivateKeyFile(config.PrivateKeyPath, config.PrivateKeyPassphrase);
-            auth.Add(new PrivateKeyAuthenticationMethod(config.Username, key));
-        }
-
-        var timeout = TimeSpan.FromSeconds(config.CommandTimeoutSeconds);
-        var client = new SshClient(new ConnectionInfo(config.Host, config.Port, config.Username, auth.ToArray())
-        { Timeout = timeout })
-        { KeepAliveInterval = timeout };
-        try
-        {
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (string.IsNullOrEmpty(home))
-                throw new InvalidOperationException("Cannot locate the Runner account's SSH user profile.");
-            PacketKnownHosts.Configure(client, Path.Combine(home, ".ssh", "known_hosts"));
-            client.Connect();
-            return client;
-        }
-        catch
-        {
-            client.Dispose();
-            throw;
-        }
-    }
-
-    internal static string CaptureCommand(PacketReaderConfig config)
+    /// <summary>Requests classic PCAP on stdout. Count and duration are both enforced by dumpcap.</summary>
+    internal static PacketToolCommand Capture(PacketReaderConfig config)
     {
         var windows = config.OperatingSystem == PacketOperatingSystem.Windows;
         string Arg(string value) => windows ? WindowsArgument(value) : Quote(value);
         var args = $"-i {Arg(config.CaptureInterface)} -F pcap -w -";
-        if (config.CapturePacketCount is { } count) args += $" -c {count}";
-        if (config.CaptureDurationSeconds is { } seconds) args += $" -a duration:{seconds}";
-        if (!string.IsNullOrWhiteSpace(config.BpfFilter)) args += $" -f {Arg(config.BpfFilter)}";
+        if (config.CapturePacketCount is { } count)
+            args += $" -c {count}";
+        if (config.CaptureDurationSeconds is { } seconds)
+            args += $" -a duration:{seconds}";
+        if (!string.IsNullOrWhiteSpace(config.BpfFilter))
+            args += $" -f {Arg(config.BpfFilter)}";
         return windows
             ? WindowsJob(config.DumpcapPath, args)
             : LinuxJob($"{Quote(config.DumpcapPath)} {args}");
     }
 
-    // Stage the bytes on the command's stdin before signalling readiness. The same channel
-    // carries the dispatch line and stays open as the lifetime of the tool, including over SSH loss.
-    internal static string ReplayCommand(PacketSenderConfig config, long bytes)
+    /// <summary>Stages exactly the announced bytes before accepting a separate replay deadline and frame limit.</summary>
+    internal static PacketToolCommand Replay(PacketSenderConfig config, long bytes)
     {
         var filename = $"qaas-replay-{Guid.NewGuid():N}.pcap";
         var rate = config.ReplayRatePacketsPerSecond is { } pps
@@ -66,37 +37,13 @@ internal static class PacketProtocolSupport
         if (config.OperatingSystem == PacketOperatingSystem.Windows)
         {
             var args = $"--intf1={WindowsArgument(config.TransmitInterface)}{rate}";
-            var directory = config.RemoteTempDirectory is { } configuredDirectory
-                ? PowerShell(configuredDirectory)
-                : "[IO.Path]::GetTempPath()";
-            var prepare = $$"""
-                $directory = {{directory}}
-                $path = [IO.Path]::Combine($directory, {{PowerShell(filename)}})
-                [IO.Directory]::CreateDirectory($directory) | Out-Null
-                $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
-                $owned = $true
-                try {
-                    $left = {{bytes}}
-                    $buffer = New-Object byte[] 65536
-                    while ($left -gt 0) {
-                        $n = $stdin.Read($buffer, 0, [Math]::Min($left, $buffer.Length))
-                        if ($n -le 0) { throw 'Incomplete PCAP upload' }
-                        $file.Write($buffer, 0, $n)
-                        $left -= $n
-                    }
-                } finally { $file.Dispose() }
-                [Console]::Write('P')
-                $line = ''
-                while (($ch = $stdin.ReadByte()) -ne 10) {
-                    if (($ch -ne 32 -and ($ch -lt 48 -or $ch -gt 57)) -or $line.Length -ge 26) { throw 'Replay cancelled' }
-                    $line += [char]$ch
-                }
-                $values = $line.Split(' ')
-                $budget = [long]$values[0]
-                $limit = [int]$values[1]
-                if ($limit -lt 1) { throw 'Invalid replay limit' }
-                """;
-            return WindowsJob(config.TcpreplayPath, args, prepare);
+            return WindowsJob(
+                config.TcpreplayPath,
+                args,
+                bytes,
+                config.RemoteTempDirectory,
+                filename
+            );
         }
 
         var tempDirectory = config.RemoteTempDirectory ?? "/tmp/qaas";
@@ -117,11 +64,16 @@ internal static class PacketProtocolSupport
                 timer=(timeout --signal=INT --kill-after={{shutdown}} "$duration")
             fi
             """;
-        return LinuxJob("\"${timer[@]}\" " + Quote(config.TcpreplayPath) +
-                        $" --limit=\"$limit\" --intf1={Quote(config.TransmitInterface)}{rate} \"$path\"", setup);
+        return LinuxJob(
+            "\"${timer[@]}\" "
+                + Quote(config.TcpreplayPath)
+                + $" --limit=\"$limit\" --intf1={Quote(config.TransmitInterface)}{rate} \"$path\"",
+            setup
+        );
     }
 
-    private static string LinuxJob(string command, string prepare = "")
+    /// <summary>Owns the child and the private staging file until exit or stdin EOF.</summary>
+    private static PacketToolCommand LinuxJob(string command, string prepare = "")
     {
         var script = $$"""
             export LC_ALL=C
@@ -149,25 +101,75 @@ internal static class PacketProtocolSupport
             child=
             exit "$status"
             """;
-        return "bash -c " + Quote(script);
+        return new PacketToolCommand("bash -c " + Quote(script), []);
     }
 
-    private static string WindowsJob(string program, string arguments, string prepare = "")
+    /// <summary>Passes values as data, keeping the encoded PowerShell command below the Windows shell limit.</summary>
+    private static PacketToolCommand WindowsJob(
+        string program,
+        string arguments,
+        long bytes = 0,
+        string? directory = null,
+        string? filename = null
+    )
     {
+        var settings = JsonSerializer.SerializeToUtf8Bytes(
+            new
+            {
+                program,
+                arguments,
+                bytes,
+                directory,
+                filename,
+            }
+        );
         var script = $$"""
             $ErrorActionPreference = 'Stop'
             $stdin = [Console]::OpenStandardInput()
+            $b = New-Object byte[] {{settings.Length}}
+            for ($i = 0; $i -lt $b.Length; $i += $n) {
+                $n = $stdin.Read($b, $i, $b.Length - $i)
+                if (!$n) { throw 'Missing job settings' }
+            }
+            $job = [Text.Encoding]::UTF8.GetString($b) | ConvertFrom-Json
             $budget = 0
             $owned = $false
             $p = $null
             $exitEvent = $null
             try {
-                {{prepare}}
-                $argsText = {{PowerShell(arguments)}}
+                if ($job.bytes) {
+                    $directory = $job.directory
+                    if (!$directory) { $directory = [IO.Path]::GetTempPath() }
+                    $path = [IO.Path]::Combine($directory, $job.filename)
+                    [IO.Directory]::CreateDirectory($directory) | Out-Null
+                    $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+                    $owned = $true
+                    try {
+                        $left = [long]$job.bytes
+                        $buffer = New-Object byte[] 65536
+                        while ($left -gt 0) {
+                            $n = $stdin.Read($buffer, 0, [Math]::Min($left, $buffer.Length))
+                            if ($n -le 0) { throw 'Incomplete PCAP upload' }
+                            $file.Write($buffer, 0, $n)
+                            $left -= $n
+                        }
+                    } finally { $file.Dispose() }
+                    [Console]::Write('P')
+                    $line = ''
+                    while (($ch = $stdin.ReadByte()) -ne 10) {
+                        if (($ch -ne 32 -and ($ch -lt 48 -or $ch -gt 57)) -or $line.Length -ge 26) { throw 'Replay cancelled' }
+                        $line += [char]$ch
+                    }
+                    $values = $line.Split(' ')
+                    $budget = [long]$values[0]
+                    $limit = [int]$values[1]
+                    if ($limit -lt 1) { throw 'Invalid replay limit' }
+                }
+                $argsText = $job.arguments
                 if ($owned) { $argsText = "--limit=$limit " + $argsText + ' "' + $path + '"' }
                 if ($budget -gt 0) { $argsText = "--duration=$([Math]::Ceiling($budget / 1000)) " + $argsText }
                 $start = New-Object Diagnostics.ProcessStartInfo
-                $start.FileName = {{PowerShell(program)}}
+                $start.FileName = $job.program
                 $start.Arguments = $argsText
                 $start.UseShellExecute = $false
                 $start.RedirectStandardInput = $true
@@ -180,7 +182,6 @@ internal static class PacketProtocolSupport
                     $exitTask = $p.WaitForExitAsync()
                     $exitHandle = $taskWaitHandle.GetValue($exitTask)
                 } else {
-                    # Windows PowerShell uses .NET Framework, where the process handle signals exit.
                     $exitEvent = New-Object Threading.ManualResetEvent($false)
                     $exitEvent.SafeWaitHandle = New-Object Microsoft.Win32.SafeHandles.SafeWaitHandle($p.Handle, $false)
                     $exitHandle = $exitEvent
@@ -204,14 +205,23 @@ internal static class PacketProtocolSupport
                 if ($owned) { [IO.File]::Delete($path) }
             }
             """;
-        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " +
-               Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        // Strip indentation only. PowerShell needs the line breaks between statements.
+        var compact = string.Join("\n", script.Split('\n', StringSplitOptions.TrimEntries));
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(compact));
+        return new PacketToolCommand(
+            "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded,
+            settings
+        );
     }
 
-    private static string Quote(string text) => "'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
-    private static string PowerShell(string text) => "'" + text.Replace("'", "''", StringComparison.Ordinal) + "'";
+    private static string Quote(string text) =>
+        "'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     private static string WindowsArgument(string text) =>
-        "\"" + Regex.Replace(text, @"(\\*)(""|\z)", match =>
-            new string('\\', match.Groups[1].Length * 2) + (match.Groups[2].Length == 0 ? "" : "\\\"")) + "\"";
+        "\""
+        + Regex.Replace(text, @"(\\*)(""|\z)", match =>
+            new string('\\', match.Groups[1].Length * 2)
+            + (match.Groups[2].Length == 0 ? "" : "\\\"")
+        )
+        + "\"";
 }

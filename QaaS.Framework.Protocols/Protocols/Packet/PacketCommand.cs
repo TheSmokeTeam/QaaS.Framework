@@ -1,29 +1,53 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
-/// <summary>One SSH channel, owned by one tool invocation.</summary>
-internal sealed class PacketCommand : IDisposable
+/// <summary>Owns a single SSH command. The action owns the underlying connection.</summary>
+internal sealed class PacketCommand : IPacketCommand
 {
     private readonly SshClient _client;
     private readonly SshCommand _command;
     private readonly Task _execution;
     private readonly ILogger _logger;
-    internal Stream Input { get; }
-    internal Stream Output => _command.OutputStream;
-    internal bool Active => !_execution.IsCompleted && _command.ExitStatus == null;
+    public Stream Input { get; }
+    public Stream Output => _command.OutputStream;
+    public bool Active => !_execution.IsCompleted && _command.ExitStatus == null;
 
-    internal PacketCommand(SshClient client, string script, ILogger logger)
+    internal PacketCommand(
+        SshClient client,
+        PacketToolCommand tool,
+        ILogger logger,
+        CancellationToken token
+    )
     {
         _client = client;
         _logger = logger;
-        _command = client.CreateCommand(script);
+        _command = client.CreateCommand(tool.Command);
         try
         {
             _execution = _command.ExecuteAsync();
+            // A channel can fail after the caller has already timed out or abandoned its iterator.
+            _ = _execution.ContinueWith(
+                t => logger.LogDebug(t.Exception, "Packet channel failed."),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default
+            );
             Input = _command.CreateInputStream();
+            if (tool.Settings.Length > 0)
+                Stage(
+                    () =>
+                    {
+                        Input.Write(tool.Settings);
+                        Input.Flush();
+                    },
+                    Interrupt,
+                    client.ConnectionInfo.Timeout,
+                    token
+                );
         }
         catch
         {
@@ -32,34 +56,30 @@ internal sealed class PacketCommand : IDisposable
         }
     }
 
-    internal void Upload(Stream pcap, TimeSpan timeout, CancellationToken token)
+    /// <summary>Releases a blocked synchronous pipe read or write on this action's connection.</summary>
+    public void Interrupt()
     {
-        var response = new byte[1];
-        void Write()
+        try
         {
-            pcap.Position = 0;
-            pcap.CopyTo(Input);
-            Input.Flush();
-            ReadStartup(response, timeout, token);
+            _client.Disconnect();
         }
-
-        void Interrupt()
+        catch (Exception error)
         {
-            try { _client.Disconnect(); }
-            catch (Exception error) { _logger.LogWarning(error, "Failed to interrupt the packet upload."); }
+            _logger.LogWarning(error, "Failed to interrupt the packet channel.");
         }
-
-        Stage(Write, Interrupt, timeout, token);
-        if (response[0] != 'P' || !Active)
-            throw new IOException("tcpreplay staging failed before dispatch.");
     }
 
-    // SSH.NET bounds each write separately. Bound the whole transfer, including a blocked write,
-    // by closing the action's private SSH connection when its peer fails or its budget expires.
-    internal static void Stage(Action upload, Action interrupt, TimeSpan timeout, CancellationToken token)
+    /// <summary>Bounds a complete transfer, including fragmented reads, with one deadline.</summary>
+    internal static void Stage(
+        Action transfer,
+        Action interrupt,
+        TimeSpan timeout,
+        CancellationToken token
+    )
     {
         token.ThrowIfCancellationRequested();
-        if (timeout <= TimeSpan.Zero) throw new TimeoutException("Replay staging deadline expired.");
+        if (timeout <= TimeSpan.Zero)
+            throw new TimeoutException("Packet transfer deadline expired.");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         stop.CancelAfter(timeout);
         try
@@ -67,66 +87,74 @@ internal sealed class PacketCommand : IDisposable
             using (stop.Token.Register(interrupt))
             {
                 stop.Token.ThrowIfCancellationRequested();
-                upload();
+                transfer();
             }
             stop.Token.ThrowIfCancellationRequested();
         }
         catch (Exception ex) when (stop.IsCancellationRequested)
         {
             token.ThrowIfCancellationRequested();
-            throw new TimeoutException("Timed out staging the replay file over SSH.", ex);
+            throw new TimeoutException("The packet operation exceeded its timeout.", ex);
         }
     }
 
-    internal void ReadStartup(byte[] buffer, TimeSpan timeout, CancellationToken token)
-    {
-        // Closing the SSH command also closes its output stream, releasing the pending read.
-        var read = Output.ReadAtLeastAsync(buffer, buffer.Length, false, token).AsTask();
-        if (read.WaitAsync(timeout, token).GetAwaiter().GetResult() == buffer.Length)
-            return;
-
-        _execution.GetAwaiter().GetResult();
-        throw new IOException($"Packet tool exited before startup (status {_command.ExitStatus}). {_command.Error}");
-    }
-
-    internal (string Output, string Error, int Status) Finish(TimeSpan timeout, CancellationToken token,
-        Stream? capture = null)
+    /// <summary>Checks channel completion and the remote exit code within the remaining tool budget.</summary>
+    public (string Output, string Error, int Status) Finish(
+        TimeSpan timeout,
+        CancellationToken token,
+        bool readOutput = false
+    )
     {
         var timer = Stopwatch.StartNew();
-        var completed = ((IAsyncResult)_execution).AsyncWaitHandle;
-        WaitHandle[] signals = [completed, token.WaitHandle];
+        WaitHandle[] signals = [((IAsyncResult)_execution).AsyncWaitHandle, token.WaitHandle];
         while (!_execution.IsCompleted)
         {
             token.ThrowIfCancellationRequested();
             var remaining = timeout - timer.Elapsed;
             if (remaining <= TimeSpan.Zero)
                 throw new TimeoutException("Packet tool exceeded its execution timeout.");
-            WaitHandle.WaitAny(signals, (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds)));
+            WaitHandle.WaitAny(
+                signals,
+                (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds))
+            );
         }
         token.ThrowIfCancellationRequested();
-        _execution.GetAwaiter().GetResult();
-        if (capture != null) Output.CopyTo(capture);
+        if (_execution.Exception is { } failure)
+            ExceptionDispatchInfo.Capture(failure.GetBaseException()).Throw();
+        if (_execution.IsCanceled)
+            throw new IOException("The SSH command was cancelled.");
         if (_command.ExitStatus is not { } status)
-            throw new IOException($"SSH channel closed without packet tool exit status. {_command.Error}");
-        return (_command.Result, _command.Error, status);
+            throw new IOException(
+                $"SSH channel closed without packet tool exit status. {_command.Error}"
+            );
+        return (readOutput ? _command.Result : string.Empty, _command.Error, status);
     }
 
+    /// <summary>Signals EOF before forcing cancellation. Cleanup must preserve an earlier transfer error.</summary>
     public void Dispose()
     {
         try
         {
-            // EOF lets both shells terminate only their own child and remove staged replay data.
             Input.Dispose();
-            if (!_execution.IsCompleted && !((IAsyncResult)_execution).AsyncWaitHandle.WaitOne(_client.ConnectionInfo.Timeout))
+            if (
+                !_execution.IsCompleted
+                && !((IAsyncResult)_execution).AsyncWaitHandle.WaitOne(
+                    _client.ConnectionInfo.Timeout
+                )
+            )
                 _command.CancelAsync();
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Packet tool shutdown was interrupted.");
         }
-        finally
+        try
         {
             _command.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to dispose the packet channel.");
         }
     }
 }

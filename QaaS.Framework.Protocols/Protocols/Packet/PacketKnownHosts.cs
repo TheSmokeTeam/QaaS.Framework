@@ -6,6 +6,7 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 /// <summary>Uses OpenSSH to match the Runner's trusted host entries, including hashed names.</summary>
 internal static class PacketKnownHosts
 {
+    /// <summary>Restricts negotiation to recognized, non-revoked keys for this host and port.</summary>
     internal static void Configure(SshClient client, string path)
     {
         var connection = client.ConnectionInfo;
@@ -29,11 +30,14 @@ internal static class PacketKnownHosts
         foreach (var algorithm in algorithms.Keys.ToArray())
         {
             var type = algorithm is "rsa-sha2-256" or "rsa-sha2-512" ? "ssh-rsa" : algorithm;
-            if (!keys.Any(entry => entry.Type == type)) algorithms.Remove(algorithm);
+            if (!keys.Any(entry => entry.Type == type))
+                algorithms.Remove(algorithm);
         }
 
         if (algorithms.Count == 0)
-            throw new InvalidOperationException($"No trusted SSH host key for {endpoint} in {path}.");
+            throw new InvalidOperationException(
+                $"No trusted SSH host key for {endpoint} in {path}."
+            );
 
         client.HostKeyReceived += (_, args) =>
         {
@@ -45,7 +49,10 @@ internal static class PacketKnownHosts
     private static string[] Lookup(string endpoint, string path, TimeSpan timeout)
     {
         if (!File.Exists(path))
-            throw new FileNotFoundException($"Runner SSH known_hosts file not found at {path}.", path);
+            throw new FileNotFoundException(
+                $"Runner SSH known_hosts file not found at {path}.",
+                path
+            );
 
         var tool = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe")
@@ -55,18 +62,44 @@ internal static class PacketKnownHosts
             UseShellExecute = false,
             RedirectStandardOutput = true,
             CreateNoWindow = true,
-            ArgumentList = { "-q", "-F", endpoint, "-f", path }
+            ArgumentList = { "-q", "-F", endpoint, "-f", path },
         };
         using var lookup = Process.Start(start)!;
-        var output = lookup.StandardOutput.ReadToEndAsync();
-        if (!lookup.WaitForExit(timeout))
+        // Drain while the child runs: a full stdout pipe can otherwise prevent process exit.
+        var timer = Stopwatch.StartNew();
+        var output = new List<string>();
+        PacketCommand.Stage(
+            () =>
+            {
+                while (lookup.StandardOutput.ReadLine() is { } line)
+                    output.Add(line);
+            },
+            () =>
+            {
+                try
+                {
+                    if (!lookup.HasExited)
+                        lookup.Kill();
+                }
+                catch (InvalidOperationException)
+                {
+                    // The process exited during shutdown.
+                }
+            },
+            timeout,
+            CancellationToken.None
+        );
+        var remaining = timeout - timer.Elapsed;
+        if (remaining <= TimeSpan.Zero || !lookup.WaitForExit(remaining))
         {
-            lookup.Kill();
+            if (!lookup.HasExited)
+                lookup.Kill();
             throw new TimeoutException($"SSH host lookup timed out for {endpoint}.");
         }
-
         if (lookup.ExitCode != 0)
-            throw new InvalidOperationException($"No trusted SSH host key found for {endpoint} in {path}.");
-        return output.GetAwaiter().GetResult().Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            throw new InvalidOperationException(
+                $"No trusted SSH host key found for {endpoint} in {path}."
+            );
+        return output.ToArray();
     }
 }

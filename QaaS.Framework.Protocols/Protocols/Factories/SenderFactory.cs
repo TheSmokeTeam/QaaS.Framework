@@ -45,6 +45,7 @@ public static class SenderFactory
         IConnectable connectable = type switch
         {
             // Protocols supporting chunk sends
+            PacketSenderConfig config => new PacketSenderProtocol(config, logger),
             RedisSenderConfig config => new RedisProtocol(config, logger),
             MsSqlSenderConfig config => new MsSqlProtocol(config, logger, timeZoneId: timeZoneId),
             OracleSenderConfig config => new OracleSqlProtocol(config, logger, timeZoneId: timeZoneId),
@@ -60,7 +61,6 @@ public static class SenderFactory
 
             // Senders which support both
             PostgreSqlSenderConfig config => new PostgreSqlProtocol(config, logger, timeZoneId: timeZoneId),
-            PacketSenderConfig config => new PacketSenderProtocol(config, logger),
 
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };

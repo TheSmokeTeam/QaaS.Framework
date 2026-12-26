@@ -10,5 +10,5 @@ public enum PacketOperatingSystem
     Linux,
 
     /// <summary>Windows PowerShell remote commands.</summary>
-    Windows
+    Windows,
 }

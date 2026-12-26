@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -12,29 +11,13 @@ namespace QaaS.Framework.Protocols.Protocols.Packet;
 
 /// <summary>Stages and replays ordered packet bursts with tcpreplay over SSH.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger) : IChunkSender, IDisposable
+public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger)
+    : IChunkSender,
+        IDisposable
 {
     private SshClient? _client;
-    private readonly Stopwatch _replay = new();
-    private TimeSpan? _lastBurstEnd;
-    private long _sent;
-    private bool _durationReached;
+    internal PacketReplaySchedule Schedule { get; } = new(configuration);
     private TimeSpan SetupTimeout => TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
-    private TimeSpan Remaining => configuration.ReplayDurationSeconds is { } seconds
-        ? TimeSpan.FromSeconds(seconds) - _replay.Elapsed : TimeSpan.MaxValue;
-
-    /// <summary>Limits source selection by packet count and, with a fixed rate, by replay duration.</summary>
-    /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public static long? GetReplayLimit(PacketSenderConfig config)
-    {
-        if (config.ReplayDurationSeconds is not { } seconds || config.ReplayRatePacketsPerSecond is not { } rate)
-            return config.ReplayPacketCount;
-        var timed = (long)seconds * rate;
-        return config.ReplayPacketCount is { } count ? Math.Min(count, timed) : timed;
-    }
-
-    /// <summary>Indicates that a configured packet count or duration has been reached.</summary>
-    public bool ReplayComplete => _durationReached || _sent >= GetReplayLimit(configuration) || Remaining <= TimeSpan.Zero;
 
     /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
@@ -44,119 +27,201 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Connect()
     {
-        if (_client != null) throw new InvalidOperationException("Packet sender already connected.");
-        _client = PacketProtocolSupport.Connect(configuration);
-        _replay.Reset();
-        _lastBurstEnd = null;
-        _durationReached = false;
-        _sent = 0;
+        if (_client != null)
+            throw new InvalidOperationException("Packet sender already connected.");
+        _client = PacketConnection.Connect(configuration);
+        Schedule.Reset();
     }
 
-    /// <summary>Stages a burst and returns the confirmed replayed frames.</summary>
+    /// <summary>Replays a chunk using the normal one-confirmation-per-item publisher contract.</summary>
+    /// <remarks>Limit exact input with FromPcap.Count. A transport cutoff leaves the chunk incomplete
+    /// and the Runner reports the count mismatch as an action failure.</remarks>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend) =>
         SendChunk(chunkDataToSend, CancellationToken.None);
 
-    /// <summary>Stages and replays a packet burst with cancellation support.</summary>
+    /// <summary>Stages a complete Ethernet burst and returns only confirmed transmissions.</summary>
+    /// <param name="chunkDataToSend">Ordered raw frames. Metadata, when present, must describe complete Ethernet frames.</param>
+    /// <param name="cancellationToken">Cancels staging, pacing or execution and closes the tool's channel.</param>
+    /// <remarks>A tool failure or ambiguous counter report fails the action. A confirmed cutoff may return a prefix.</remarks>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public IReadOnlyList<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend,
-        CancellationToken cancellationToken)
+    public IReadOnlyList<DetailedData<object>> SendChunk(
+        IEnumerable<Data<object>> chunkDataToSend,
+        CancellationToken cancellationToken
+    )
     {
-        var client = _client ?? throw new InvalidOperationException("Packet sender is not connected.");
-        cancellationToken.ThrowIfCancellationRequested();
-        if (ReplayComplete) return [];
-        if (GetReplayLimit(configuration) is { } max && max - _sent < int.MaxValue)
-            chunkDataToSend = chunkDataToSend.Take((int)(max - _sent));
-        var data = chunkDataToSend.ToList();
-        if (data.Count == 0) return [];
-        WaitForNextBurst(cancellationToken);
-        if (ReplayComplete) return [];
+        var client = _client
+            ?? throw new InvalidOperationException("Packet sender is not connected.");
+        return SendBurst(chunkDataToSend, cancellationToken, tool => new PacketCommand(
+            client,
+            tool,
+            logger,
+            cancellationToken
+        ));
+    }
+
+    /// <summary>Caps enumeration, stages the burst, then credits setup time against the next dispatch.</summary>
+    internal IReadOnlyList<DetailedData<object>> SendBurst(
+        IEnumerable<Data<object>> source,
+        CancellationToken token,
+        Func<PacketToolCommand, IPacketCommand> start
+    )
+    {
+        token.ThrowIfCancellationRequested();
+        if (!Schedule.CanDispatch)
+            return [];
+        if (Schedule.RemainingItems is { } remaining && remaining < int.MaxValue)
+            source = source.Take((int)remaining);
+        var data = source.ToList();
+        if (data.Count == 0)
+            return [];
+        if (
+            data.Any(item =>
+                item.Body is not byte[] { Length: >= PacketHeaders.EthernetHeaderSize }
+            )
+        )
+            throw new InvalidDataException(
+                "Packet replay requires at least a complete 14-byte Ethernet header."
+            );
 
         using var pcap = new MemoryStream();
-        var replayOffsets = configuration.ReplayRatePacketsPerSecond == null ? new List<TimeSpan>(data.Count) : null;
-        PacketPcapCodec.Write(pcap, data, replayOffsets);
-        var script = PacketProtocolSupport.ReplayCommand(configuration, pcap.Length);
-        using var command = new PacketCommand(client, script, logger);
-        var timeout = _replay.IsRunning && Remaining < SetupTimeout ? Remaining : SetupTimeout;
+        var offsets =
+            configuration.ReplayRatePacketsPerSecond == null
+                ? new List<TimeSpan>(data.Count)
+                : null;
+        PacketPcapCodec.Write(pcap, data, offsets);
+        if (!Schedule.CanDispatch)
+            return [];
+        using var command = start(PacketToolCommand.Replay(configuration, pcap.Length));
         try
         {
-            command.Upload(pcap, timeout, cancellationToken);
+            Upload(command, pcap, token);
         }
-        catch (TimeoutException) when (ReplayComplete)
+        catch (TimeoutException) when (Schedule.Remaining <= TimeSpan.Zero)
         {
             return [];
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        if (ReplayComplete) return [];
-
-        var count = Replay(command, data.Count, replayOffsets, cancellationToken);
-        var confirmationTime = DateTime.UtcNow;
-        return data.Take(count).Select(item => item.CloneDetailed(confirmationTime)).ToArray();
+        Schedule.WaitForNextBurst(token);
+        if (!Schedule.CanDispatch)
+            return [];
+        var count = Replay(command, data.Count, offsets, token);
+        var confirmed = Schedule.Clock.GetUtcNow().UtcDateTime;
+        return data.Take(count).Select(item => item.CloneDetailed(confirmed)).ToArray();
     }
 
-    private void WaitForNextBurst(CancellationToken token)
+    /// <summary>Waits for the staging acknowledgement before sending any dispatch instruction.</summary>
+    private void Upload(IPacketCommand command, MemoryStream pcap, CancellationToken token)
     {
-        if (!_lastBurstEnd.HasValue || configuration.BurstPauseMs == 0) return;
-
-        var sinceLastBurst = _replay.Elapsed - _lastBurstEnd.Value;
-        var pause = TimeSpan.FromMilliseconds(configuration.BurstPauseMs) - sinceLastBurst;
-        if (Remaining <= pause)
-        {
-            _durationReached = true;
-            return;
-        }
-
-        if (pause > TimeSpan.Zero && token.WaitHandle.WaitOne((int)Math.Ceiling(pause.TotalMilliseconds)))
-            token.ThrowIfCancellationRequested();
+        var timeout =
+            Schedule.Started && Schedule.Remaining < SetupTimeout
+                ? Schedule.Remaining
+                : SetupTimeout;
+        PacketCommand.Stage(
+            () =>
+            {
+                pcap.Position = 0;
+                pcap.CopyTo(command.Input);
+                command.Input.Flush();
+                if (command.Output.ReadByte() != 'P' || !command.Active)
+                    throw new IOException("tcpreplay staging failed before dispatch.");
+            },
+            command.Interrupt,
+            timeout,
+            token
+        );
     }
 
-    private int Replay(PacketCommand command, int frameCount, List<TimeSpan>? replayOffsets, CancellationToken cancellationToken)
+    /// <summary>Uses the earlier of the recorded or fixed-rate frame limit and the replay deadline.</summary>
+    private int Replay(
+        IPacketCommand command,
+        int frameCount,
+        List<TimeSpan>? replayOffsets,
+        CancellationToken token
+    )
     {
-        var remaining = Remaining;
-        if (remaining <= TimeSpan.Zero) return 0;
-        var budget = configuration.ReplayDurationSeconds.HasValue ? (long)Math.Ceiling(remaining.TotalMilliseconds) : 0;
-        int limit;
-        TimeSpan expected;
-        if (configuration.ReplayRatePacketsPerSecond is { } rate)
-        {
-            limit = (int)Math.Min(frameCount, Math.Ceiling(remaining.TotalSeconds * rate));
-            expected = TimeSpan.FromSeconds((double)limit / rate);
-        }
-        else
-        {
-            var offsets = replayOffsets!;
-            limit = offsets.FindIndex(offset => offset >= remaining);
-            if (limit < 0) limit = frameCount;
-            expected = offsets[limit - 1];
-        }
-        if (!_replay.IsRunning) _replay.Start();
-        command.Input.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"{budget} {limit}\n")));
-        command.Input.Flush();
-        var result = command.Finish((expected < remaining ? expected : remaining) + SetupTimeout, cancellationToken);
-        _lastBurstEnd = _replay.Elapsed;
-        var timedOut = budget > 0 && (result.Status == 124 || Remaining <= TimeSpan.Zero);
-        if (result.Status != 0 && !(timedOut && result.Status == 124))
-            throw new IOException($"tcpreplay failed with exit status {result.Status}. {result.Error}");
-        var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, timedOut);
-        _durationReached = timedOut || limit < frameCount;
-        _sent += count;
-        logger.LogDebug("Confirmed {Count} packets on {Interface}.", count, configuration.TransmitInterface);
+        var remaining = Schedule.Remaining;
+        if (remaining <= TimeSpan.Zero)
+            return 0;
+        var (limit, expected) = Schedule.SelectBurst(frameCount, replayOffsets, remaining);
+
+        // Recorded timing can require scanning a large burst. Refresh the budget before dispatch.
+        remaining = Schedule.Remaining;
+        if (remaining <= TimeSpan.Zero)
+            return 0;
+        var budget = configuration.ReplayDurationSeconds.HasValue
+            ? (long)Math.Ceiling(remaining.TotalMilliseconds)
+            : 0;
+
+        var instruction = Encoding.ASCII.GetBytes(
+            FormattableString.Invariant($"{budget} {limit}\n")
+        );
+        var dispatch = Schedule.Dispatch();
+        PacketCommand.Stage(
+            () =>
+            {
+                command.Input.Write(instruction);
+                command.Input.Flush();
+            },
+            command.Interrupt,
+            remaining < SetupTimeout ? remaining : SetupTimeout,
+            token
+        );
+        var result = command.Finish(
+            (expected < remaining ? expected : remaining) + SetupTimeout,
+            token,
+            readOutput: true
+        );
+        var confirmation = Schedule.Elapsed;
+        // A delayed response alone never proves a cutoff. The wrapper reports its own timeout as 124.
+        var cutoff = budget > 0 && result.Status == 124;
+        if (result.Status != 0 && !cutoff)
+            throw new IOException(
+                $"tcpreplay failed with exit status {result.Status}. {result.Error}"
+            );
+        var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, cutoff);
+        Schedule.Confirm(dispatch, confirmation, count, cutoff || limit < frameCount);
+        logger.LogDebug(
+            "Confirmed {Count} packets on {Interface}.",
+            count,
+            configuration.TransmitInterface
+        );
         return count;
     }
 
+    /// <summary>Requires one consistent set of counters even for a tool stopped at its deadline.</summary>
     internal static int ConfirmedCount(string text, int requested, bool timedOut)
     {
         int Counter(string label)
         {
-            var match = Regex.Match(text, $@"(?m)^\s*{label} packets:\s*(\d+)\s*$", RegexOptions.CultureInvariant);
-            return int.TryParse(match.Groups[1].Value, CultureInfo.InvariantCulture, out var value)
-                ? value : throw new IOException($"Missing tcpreplay {label} packet counter. Replay outcome is unknown.");
+            var matches = Regex.Matches(
+                text,
+                $@"(?m)^\s*{label} packets:\s*(\d+)\s*$",
+                RegexOptions.CultureInvariant
+            );
+            return
+                matches.Count == 1
+                && int.TryParse(
+                    matches[0].Groups[1].Value,
+                    CultureInfo.InvariantCulture,
+                    out var value
+                )
+                ? value
+                : throw new IOException(
+                    $"Missing or ambiguous tcpreplay {label} packet counter. Replay outcome is unknown."
+                );
         }
 
         var sent = Counter("Successful");
-        if (Counter("Failed") != 0 || Counter("Truncated") != 0 || sent > requested || (!timedOut && sent != requested))
-            throw new IOException($"tcpreplay could not confirm ordered transmission of all {requested} packets.");
+        if (
+            Counter("Failed") != 0
+            || Counter("Truncated") != 0
+            || sent > requested
+            || (!timedOut && sent != requested)
+        )
+            throw new IOException(
+                $"tcpreplay could not confirm ordered transmission of all {requested} packets."
+            );
         return sent;
     }
 
@@ -164,9 +229,15 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public void Disconnect()
     {
-        _client?.Dispose();
+        try
+        {
+            _client?.Dispose();
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Failed to close the replay connection.");
+        }
         _client = null;
-        _replay.Stop();
     }
 
     /// <summary>Releases the SSH session.</summary>

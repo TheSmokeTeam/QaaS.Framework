@@ -6,7 +6,8 @@ namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 [TestFixture]
 public class PacketKnownHostsTests
 {
-    private const string Key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINDfdzpX6rjlOjW1IMyE82rM6mZPn/PbiWybUlMJK6Jm";
+    private const string Key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINDfdzpX6rjlOjW1IMyE82rM6mZPn/PbiWybUlMJK6Jm";
     private string _file = null!;
 
     [SetUp]
@@ -25,7 +26,10 @@ public class PacketKnownHostsTests
 
         PacketKnownHosts.Configure(client, _file);
 
-        Assert.That(client.ConnectionInfo.HostKeyAlgorithms.Keys, Is.EquivalentTo(new[] { "ssh-ed25519" }));
+        Assert.That(
+            client.ConnectionInfo.HostKeyAlgorithms.Keys,
+            Is.EquivalentTo(new[] { "ssh-ed25519" })
+        );
     }
 
     [TestCase("other")]

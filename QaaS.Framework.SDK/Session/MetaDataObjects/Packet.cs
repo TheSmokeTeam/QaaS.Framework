@@ -9,13 +9,13 @@ namespace QaaS.Framework.SDK.Session.MetaDataObjects;
 public record Packet
 {
     /// <summary>
-    /// Zero-based packet position in the capture or replay stream.
+    /// Zero-based position in the capture, or in the selected generator output across files after filtering and skipping.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? SequenceIndex { get; init; }
 
     /// <summary>
-    /// Timestamp recorded by the capture source, in UTC.
+    /// UTC capture time. Replay confirmation is stored separately on the session item.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? TimestampUtc { get; init; }
@@ -39,7 +39,7 @@ public record Packet
     public string? LinkType { get; init; }
 
     /// <summary>
-    /// Optional protocol metadata supplied by the capture source.
+    /// Decoded header fields and capture precision. The timestamp_nanoseconds field preserves the exact fractional second.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IDictionary<string, string>? ProtocolMetadata { get; init; }
