@@ -388,6 +388,12 @@ public class SDKBehaviorTests
                 Serializer = new QaaS.Framework.Serialization.Serializers.Json(),
                 Deserializer = new QaaS.Framework.Serialization.Deserializers.Json()
             });
+            Assert.Throws<InvalidOperationException>(() => _ = new MetaData
+            {
+                Temporal = new Temporal("activity", null),
+                Deserializer = new QaaS.Framework.Serialization.Deserializers.Json(),
+                Serializer = new QaaS.Framework.Serialization.Serializers.Json()
+            });
         });
     }
 

@@ -4,9 +4,7 @@
 
 Test project for `QaaS.Framework.Protocols`. Covers factory selection,
 `IConnectable` lifecycle, and a representative subset of round-trips
-across the protocol abstractions. Heavier integration tests that
-require real brokers / databases live downstream in
-`QaaS.Runner.E2ETests`.
+across the protocol abstractions. [TemporalProtocolTests](ProtocolsTests/TemporalProtocolTests.cs) exercises the production adapter with SDK client doubles and real payload conversion. SQL Server and PostGIS fixtures run when their test connection strings are supplied.
 
 ## Layout
 
@@ -23,8 +21,7 @@ require real brokers / databases live downstream in
 
 - **NUnit 4** + **Moq**. Constraint-model `Assert.That(...)`.
 - External transports are mocked at the client-library level (Moq for
-  abstractions, fakes for raw clients). No Docker / no live brokers in
-  this project.
+  abstractions, fakes for raw clients). Keep the default test run independent of external services.
 - Each test owns its `IConnectable` instance; teardown disposes it.
 - Factory selection tests assert on the concrete returned type per
   `SerializationType` and per protocol config.
@@ -33,7 +30,7 @@ require real brokers / databases live downstream in
 
 ## Forbidden
 
-- Reaching out to real Kafka / RabbitMQ / SQL / S3 / etc.
+- Reaching out to external services in default test runs. Live database fixtures require explicit test connection settings.
 - Leaking connections across tests.
 - Asserting on protocol-internal field state via reflection — drive
   through the public abstractions.

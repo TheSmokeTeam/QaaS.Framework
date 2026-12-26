@@ -1,4 +1,5 @@
-﻿using QaaS.Framework.Serialization.Deserializers;
+﻿using System.Text.Json.Serialization;
+using QaaS.Framework.Serialization.Deserializers;
 using QaaS.Framework.Serialization.Serializers;
 
 namespace QaaS.Framework.SDK.Session.MetaDataObjects;
@@ -17,6 +18,10 @@ public record MetaData
     public RabbitMq? RabbitMq { get; init; }
     public Http? Http { get; init; }
     public Redis? Redis { get; init; }
+
+    /// <summary>Standalone activity execution identity.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Temporal? Temporal { get; init; }
     public Storage? Storage { get; init; }
 
     /// <summary>

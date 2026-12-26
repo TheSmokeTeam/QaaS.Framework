@@ -2,6 +2,8 @@ using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects;
 using QaaS.Framework.Protocols.ConfigurationObjects.Grpc;
 using QaaS.Framework.Protocols.ConfigurationObjects.Http;
+using QaaS.Framework.Protocols.ConfigurationObjects.Temporal;
+
 namespace QaaS.Framework.Protocols.Protocols.Factories;
 
 /// <summary>
@@ -18,11 +20,13 @@ public static class TransactorFactory
     /// <param name="timeOut">Timeout duration for the transactor operations</param>
     /// <returns>An instance of ITransactor configured according to the provided configuration</returns>
     /// <exception cref="InvalidOperationException">Thrown when the provided configuration type is not supported or recognized</exception>
+    /// <qaas-docs group="Framework APIs" subgroup="Protocols" />
     public static ITransactor CreateTransactor(ITransactorConfig type, ILogger logger, TimeSpan timeOut)
     {
         return type switch
         {
             HttpTransactorConfig config => new HttpProtocol(config, logger, timeOut),
+            TemporalTransactorConfig config => new TemporalProtocol(config, logger, timeOut),
             GrpcTransactorConfig config => new GrpcProtocol(config, logger, timeOut),
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };

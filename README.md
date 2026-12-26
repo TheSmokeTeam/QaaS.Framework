@@ -83,7 +83,7 @@ Supported protocol families in `QaaS.Framework.Protocols`:
 | Family | Implementations |
 |---|---|
 | Messaging / Queueing | RabbitMQ, Kafka, IBM MQ |
-| HTTP / RPC | HTTP, gRPC |
+| Request / response | HTTP, gRPC, Temporal |
 | Databases | PostgreSQL, Oracle, MSSQL, Trino, MongoDB, Redis |
 | Search / Monitoring | Elasticsearch, Prometheus |
 | File / Storage | S3, SFTP, Socket |

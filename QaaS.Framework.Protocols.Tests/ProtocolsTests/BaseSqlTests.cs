@@ -314,6 +314,42 @@ public class BaseSqlTests
         Assert.That(result[0].Timestamp, Is.Not.Null);
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ReadChunk_WithoutInsertionTimeField_OnlyWarnsAtStartupUnlessAllowed(bool allow)
+    {
+        var logger = new CollectingLogger();
+        var protocol = new InspectableSqlProtocol(new SqlReaderConfig
+        {
+            TableName = "tbl",
+            AllowNoInsertionTimeField = allow
+        }, logger, _dbConnectionMock!.Object);
+
+        Assert.That(logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(allow ? 0 : 1));
+        logger.Entries.Clear();
+
+        _ = protocol.ReadChunk(TimeSpan.FromMilliseconds(5));
+
+        Assert.That(logger.Entries.Where(entry => entry.Level == LogLevel.Warning), Is.Empty);
+    }
+
+    [Test]
+    public void ReadChunk_WithInsertionTimeField_WarnsWhenLastChangeIsUnknown()
+    {
+        var logger = new CollectingLogger();
+        var protocol = new SequencedMockSqlProtocol(new SqlReaderConfig
+        {
+            TableName = "tbl",
+            InsertionTimeField = "created_at",
+            AllowNoInsertionTimeField = true
+        }, logger, [null], _dbConnectionMock!.Object);
+
+        _ = protocol.ReadChunk(TimeSpan.Zero);
+
+        var warning = logger.Entries.Single(entry => entry.Level == LogLevel.Warning);
+        Assert.That(warning.Message, Does.Contain("since the last table change in table tbl"));
+    }
+
     [Test]
     public void ReadChunk_WhenPollingForTimeout_LogsSingleSummaryDebugMessage()
     {

@@ -27,7 +27,7 @@ csharpier format <changed-files>
 | Project | Purpose |
 |---|---|
 | `QaaS.Framework.SDK` | Core hook contracts (`IHook`, `IGenerator`, `IAssertion`, `IProbe`, `ITransactionProcessor`), `Context`, `Data<T>`, `SessionData`, `DataSource`, the `BaseHook<TConfig>` family, the data-source builder. |
-| `QaaS.Framework.Protocols` | Protocol abstractions (`IReader`, `ISender`, `ITransactor`, `IFetcher`, `IChunkSender`, `IChunkReader`, `IConnectable`) and 15+ implementations (Kafka, RabbitMQ, HTTP, gRPC, MS-SQL, PostgreSQL, Oracle, Trino, Redis, MongoDB, Elasticsearch, Prometheus, S3, SFTP, Socket, IBM MQ, Mocker). |
+| `QaaS.Framework.Protocols` | Protocol abstractions (`IReader`, `ISender`, `ITransactor`, `IFetcher`, `IChunkSender`, `IChunkReader`, `IConnectable`) and 15+ implementations (Kafka, RabbitMQ, HTTP, gRPC, Temporal standalone activities, MS-SQL, PostgreSQL, Oracle, Trino, Redis, MongoDB, Elasticsearch, Prometheus, S3, SFTP, Socket, IBM MQ, Mocker). |
 | `QaaS.Framework.Policies` | Chain-of-responsibility policy engine: `Policy` base, `CountPolicy`, `TimeoutPolicy`, `LoadBalancePolicy`, `AdvancedLoadBalancePolicy`. Each policy has an `Index` controlling chain order. |
 | `QaaS.Framework.Configurations` | YAML loading, placeholder resolution (`${path ?? default}`), reference resolution, ~20 custom `ValidationAttribute`s. |
 | `QaaS.Framework.Serialization` | Multi-format serialisers/deserialisers (`Binary`, `Json`, `MessagePack`, `Xml`, `Yaml`, `ProtobufMessage`, `XmlElement`) with null-safe factories. |
@@ -93,7 +93,7 @@ Specialisations:
 |---|---|---|
 | `IReader` | `Read(TimeSpan)` | Single-message consumer with timeout. |
 | `ISender` | `Send(Data<object>)` | Single-message publisher. |
-| `ITransactor` | `Transact(Data<object>)` | Synchronous request → response (HTTP, gRPC). |
+| `ITransactor` | `Transact(Data<object>)` | Synchronous request → response (HTTP, gRPC, Temporal standalone activities). |
 | `IFetcher` | `Collect(start, end)` | Historical / range-based collector. |
 | `IChunkReader` / `IChunkSender` | batch variants | Bulk read/write. |
 
