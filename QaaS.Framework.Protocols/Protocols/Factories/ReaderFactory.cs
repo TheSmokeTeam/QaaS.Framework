@@ -8,6 +8,8 @@ using QaaS.Framework.Protocols.ConfigurationObjects.Redis;
 using QaaS.Framework.Protocols.ConfigurationObjects.S3;
 using QaaS.Framework.Protocols.ConfigurationObjects.Socket;
 using QaaS.Framework.Protocols.ConfigurationObjects.Sql;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Protocols.Packet;
 using QaaS.Framework.SDK.Session;
 
 namespace QaaS.Framework.Protocols.Protocols.Factories;
@@ -53,6 +55,7 @@ public static class ReaderFactory
             TrinoReaderConfig config => (null, new TrinoSqlProtocol(config, logger, timeZoneId: timeZoneId)),
             ElasticReaderConfig config => (null, new ElasticProtocol(config, effectiveDataFilter, logger)),
             S3BucketReaderConfig config => (null, new S3Protocol(config, effectiveDataFilter, logger)),
+            PacketReaderConfig config => (null, new PacketReaderProtocol(config, logger)),
             
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")
         };

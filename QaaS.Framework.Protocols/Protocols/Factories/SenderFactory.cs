@@ -8,6 +8,8 @@ using QaaS.Framework.Protocols.ConfigurationObjects.S3;
 using QaaS.Framework.Protocols.ConfigurationObjects.Sftp;
 using QaaS.Framework.Protocols.ConfigurationObjects.Socket;
 using QaaS.Framework.Protocols.ConfigurationObjects.Sql;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Protocols.Packet;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.SDK.Session;
 
@@ -43,6 +45,7 @@ public static class SenderFactory
         IConnectable connectable = type switch
         {
             // Protocols supporting chunk sends
+            PacketSenderConfig config => new PacketSenderProtocol(config, logger),
             RedisSenderConfig config => new RedisProtocol(config, logger),
             MsSqlSenderConfig config => new MsSqlProtocol(config, logger, timeZoneId: timeZoneId),
             OracleSenderConfig config => new OracleSqlProtocol(config, logger, timeZoneId: timeZoneId),
