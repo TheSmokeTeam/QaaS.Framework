@@ -9,6 +9,14 @@ namespace QaaS.Framework.Providers.ObjectCreation;
 /// </summary>
 public class ByNameObjectCreator(ILogger logger): IByNameObjectCreator
 {
+    /// <summary>
+    /// Narrows an assembly snapshot before inspecting its types for implementations of an application contract.
+    /// Preserves discovery order, including duplicate names, indirect references and unresolved dependencies.
+    /// The caller must still test each candidate type for assignability.
+    /// </summary>
+    public static Assembly[] GetImplementationCandidates(Type contract, Assembly[] assemblies) =>
+        AssemblyCandidates.Select(contract, assemblies);
+
     /// <inheritdoc />
     public bool IsTypeSubClassOfT<T>(Type type) => 
         typeof(T).IsAssignableFrom(type) && type is { IsAbstract: false, IsClass: true };

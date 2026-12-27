@@ -50,13 +50,15 @@ public static class SenderFactory
             ElasticSenderConfig config => new ElasticProtocol(config, effectiveDataFilter, logger),
 
             // Protocols supporting singular sends
-            RabbitMqSenderConfig config => new RabbitMqProtocol(config, logger),
             KafkaTopicSenderConfig config => new KafkaTopicProtocol(config, logger),
             SftpSenderConfig config => new SftpProtocol(config, logger),
             SocketSenderConfig config => new SocketProtocol(config, logger),
             S3BucketSenderConfig config => new S3Protocol(config, logger),
 
             // Senders which support both
+            RabbitMqSenderConfig { PublisherConfirms: false } when isChunkable =>
+                throw new InvalidOperationException("RabbitMQ chunk publishing requires PublisherConfirms."),
+            RabbitMqSenderConfig config => new RabbitMqProtocol(config, logger),
             PostgreSqlSenderConfig config => new PostgreSqlProtocol(config, logger, timeZoneId: timeZoneId),
 
             _ => throw new InvalidOperationException($"Protocol type {type.GetType().Name} is not supported")

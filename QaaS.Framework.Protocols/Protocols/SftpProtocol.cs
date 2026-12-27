@@ -44,7 +44,7 @@ public class SftpProtocol : ISender, IDisposable
         lock (_sendLock)
             _producer.WriteAllBytes(
                 GetCurrentFilePath(dataToSend),
-                dataToSend.CastObjectData<byte[]>().Body!
+                dataToSend.GetByteBody()!
             );
         return dataToSend.CloneDetailed();
     }

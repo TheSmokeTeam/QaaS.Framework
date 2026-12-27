@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics.CodeAnalysis;
-using System.Text;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
@@ -91,28 +90,26 @@ public class PostgreSqlProtocol : BaseSqlProtocol<NpgsqlConnection>, ISender
             $"COPY {TableName} ({string.Join(", ", columnNames)}) FROM STDIN"
                 + $" (FORMAT text, DELIMITER ';', NULL '{nullValueRepresentation}')"
         );
+        // Format each row before writing it. Reuse field references instead of copying
+        // the entire row through a StringBuilder and a second, potentially large string.
+        var fields = new string?[chunkData.Columns.Count];
         foreach (DataRow row in chunkData.Rows)
         {
-            var rowBuilder = new StringBuilder();
-            var firstColumn = true;
-            foreach (DataColumn column in chunkData.Columns)
+            for (var i = 0; i < fields.Length; i++)
             {
-                if (!firstColumn)
-                {
-                    rowBuilder.Append(';');
-                }
-
-                // Escape all native occurrences of delimiter ;
-                var columnValue = row[column];
-                var nullableColumnValue =
-                    columnValue == DBNull.Value
-                        ? nullValueRepresentation
-                        : columnValue.ToString()?.Replace(";", "\\;");
-                rowBuilder.Append(nullableColumnValue);
-                firstColumn = false;
+                var value = row[i];
+                fields[i] = value == DBNull.Value
+                    ? nullValueRepresentation
+                    : value.ToString()?.Replace(";", "\\;");
             }
 
-            writer.WriteLine(rowBuilder.ToString());
+            for (var i = 0; i < fields.Length; i++)
+            {
+                if (i != 0)
+                    writer.Write(';');
+                writer.Write(fields[i]);
+            }
+            writer.WriteLine();
         }
 
         writer.Close();
@@ -246,9 +243,5 @@ public class PostgreSqlProtocol : BaseSqlProtocol<NpgsqlConnection>, ISender
             && !dataTypeName.StartsWith("pg_catalog.", StringComparison.OrdinalIgnoreCase);
     }
 
-    public DetailedData<object> Send(Data<object> dataToSend)
-    {
-        RowInsertIntoTable(GetDataTableFromRawDataChunk([dataToSend]));
-        return dataToSend.CloneDetailed();
-    }
+    public DetailedData<object> Send(Data<object> dataToSend) => SendSingleRow(dataToSend);
 }

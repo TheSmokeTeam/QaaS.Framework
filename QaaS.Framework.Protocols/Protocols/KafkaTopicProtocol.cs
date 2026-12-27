@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
@@ -21,16 +22,25 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
     private readonly int? _messageSendMaxRetries;
     private readonly double? _messageSendRetriesIntervalMs;
     private readonly Dictionary<string, object?>? _headers;
+    private readonly KafkaHeaderCache? _defaultHeaders;
     private readonly string _topicName;
     private readonly byte[]? _defaultKafkaKey;
     private readonly int? _partition;
+    private readonly TopicPartition? _assignedPartition;
+    private readonly TopicPartition? _defaultDestination;
+    private readonly int _manualPollIntervalMessages;
+    private long _acceptedMessages;
 
     private readonly KafkaCommitMode _commitMode;
     private readonly int _commitBatchSize;
-    private readonly Dictionary<TopicPartition, Offset> _pendingOffsets = new();
+    // ConsumeResult.TopicPartition constructs a new object on every access.
+    // Track the value pair until the offsets are handed to the client.
+    private readonly Dictionary<(string Topic, Partition Partition), Offset> _pendingOffsets = new();
     private int _pendingReceipts;
+    private (string Topic, Partition Partition)? _pendingPartition;
+    private Offset _nextOffset;
     private readonly int? _flushTimeoutMs;
-    private readonly bool _reportDeliveryErrors;
+    private readonly Action<DeliveryReport<byte[]?, byte[]?>>? _deliveryHandler;
     private KafkaException? _deliveryError;
 
     public KafkaTopicProtocol(KafkaTopicReaderConfig configuration, ILogger logger)
@@ -42,6 +52,11 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
         IConsumer<byte[]?, byte[]?>? consumer
     )
     {
+        if (configuration.AssignedPartition is { } partition)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(partition, nameof(configuration.AssignedPartition));
+            _assignedPartition = new TopicPartition(configuration.TopicName, new Partition(partition));
+        }
         if (!Enum.IsDefined(configuration.CommitMode))
             throw new ArgumentOutOfRangeException(nameof(configuration.CommitMode));
         if (configuration.CommitMode == KafkaCommitMode.Batched)
@@ -56,25 +71,12 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
             return;
         }
         var builder = new ConsumerBuilder<byte[]?, byte[]?>(CreateConsumerConfig(configuration));
-        if (_commitMode == KafkaCommitMode.Batched)
+        if (_commitMode == KafkaCommitMode.Batched && _assignedPartition == null)
         {
-            builder.SetPartitionsRevokedHandler(
-                (client, partitions) =>
-                {
-                    var revoked = partitions.Select(x => x.TopicPartition).ToArray();
-                    try
-                    {
-                        CommitPending(client, revoked);
-                    }
-                    finally
-                    {
-                        ForgetPartitions(revoked);
-                    }
-                }
-            );
-            builder.SetPartitionsLostHandler(
-                (_, partitions) => ForgetPartitions(partitions.Select(x => x.TopicPartition))
-            );
+            builder.SetPartitionsRevokedHandler((client, partitions) =>
+                ReleasePartitions(client, partitions.Select(item => item.TopicPartition).ToArray(), lost: false));
+            builder.SetPartitionsLostHandler((client, partitions) =>
+                ReleasePartitions(client, partitions.Select(item => item.TopicPartition).ToArray(), lost: true));
         }
         _consumer = builder.Build();
     }
@@ -90,6 +92,8 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
             SaslPassword = configuration.Password,
             BootstrapServers = string.Join(", ", configuration.HostNames!),
             GroupId = configuration.GroupId,
+            RetryBackoffMs = configuration.RetryBackoffMs,
+            RetryBackoffMaxMs = configuration.RetryBackoffMaxMs,
             SessionTimeoutMs = configuration.SessionTimeOutMs,
             AutoOffsetReset = configuration.AutoOffsetReset,
             EnableAutoCommit =
@@ -110,6 +114,11 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
     ) =>
         new()
         {
+            // OnDelivery reads only Error. Avoid retaining message bodies and rebuilding
+            // headers for that callback. Broker acknowledgements and flush are unchanged.
+            EnableDeliveryReports = configuration.ReportDeliveryErrors,
+            DeliveryReportFields = "none",
+            EnableBackgroundPoll = configuration.ManualPollIntervalMessages > 0 ? false : null,
             LingerMs = configuration.LingerMs,
             BatchSize = configuration.BatchSize,
             Acks = configuration.Acks,
@@ -139,12 +148,19 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
     )
     {
         _logger = logger;
+        ArgumentOutOfRangeException.ThrowIfNegative(configuration.ManualPollIntervalMessages);
+        _manualPollIntervalMessages = configuration.ManualPollIntervalMessages;
         _producer =
             producer
             ?? new ProducerBuilder<byte[]?, byte[]?>(CreateProducerConfig(configuration)).Build();
         _flushTimeoutMs = configuration.FlushTimeoutMs;
-        _reportDeliveryErrors = configuration.ReportDeliveryErrors;
+        _deliveryHandler = configuration.ReportDeliveryErrors ? OnDelivery : null;
+        if (configuration.TopicName != null)
+            _defaultDestination = new TopicPartition(configuration.TopicName, new Partition(configuration.Partition));
         _headers = configuration.Headers;
+        // A custom producer can retain and mutate the message after Produce returns.
+        if (producer == null && _headers?.GetType() == typeof(Dictionary<string, object?>))
+            _defaultHeaders = new KafkaHeaderCache();
         _topicName = configuration.TopicName!;
         _messageSendMaxRetries = configuration.MessageSendMaxRetries;
         _messageSendRetriesIntervalMs = configuration.MessageSendRetriesIntervalMs;
@@ -159,15 +175,70 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
 
     private string GetTopicName(Data<object> data) => data.MetaData?.Kafka?.TopicName ?? _topicName;
 
-    private Headers? GetHeaders(Data<object> data)
+    private TopicPartition GetDestination(Data<object> data)
     {
-        var configHeaders = data.MetaData?.Kafka?.Headers ?? _headers;
-        if (configHeaders == null)
+        if (data.MetaData?.Kafka?.TopicName == null && _defaultDestination != null)
+            return _defaultDestination;
+
+        return new TopicPartition(GetTopicName(data), new Partition(_partition!.Value));
+    }
+
+    private static Dictionary<string, object?>? DecodeHeaders(Headers? headers)
+    {
+        if (headers == null)
             return null;
-        var headers = new Headers();
-        foreach (var header in configHeaders)
-            headers.Add(header.Key, Encoding.UTF8.GetBytes((string)header.Value!));
-        return headers;
+
+        var decoded = new Dictionary<string, object?>(headers.Count, StringComparer.Ordinal);
+        if (headers.Count == 0)
+            return decoded;
+
+        // Preserve the first occurrence order and decode only the last value for a
+        // repeated key. An earlier value can be null even when the last value is valid.
+        foreach (var header in headers)
+            decoded[header.Key] = header;
+
+        foreach (var (key, value) in decoded)
+            decoded[key] = DecodeHeader(((IHeader)value!).GetValueBytes());
+
+        return decoded;
+    }
+
+    private static string DecodeHeader(byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (Ascii.IsValid(bytes))
+            return Encoding.ASCII.GetString(bytes);
+        if (bytes.Length > 64 * 1024)
+            return Encoding.UTF8.GetString(bytes);
+
+        // Kafka header values can contain arbitrary bytes. Decode once with the same
+        // UTF-8 replacement fallback. One char per byte covers the worst case.
+        char[]? rented = null;
+        Span<char> buffer = bytes.Length <= 256
+            ? stackalloc char[bytes.Length]
+            : (rented = ArrayPool<char>.Shared.Rent(bytes.Length));
+        try
+        {
+            var written = Encoding.UTF8.GetChars(bytes, buffer);
+            return new string(buffer[..written]);
+        }
+        finally
+        {
+            if (rented != null)
+                ArrayPool<char>.Shared.Return(rented, clearArray: true);
+        }
+    }
+
+    private Headers? GetHeaders(Data<object> data, out KafkaHeaderCache.Snapshot? snapshot)
+    {
+        snapshot = null;
+        var overrides = data.MetaData?.Kafka?.Headers;
+        if (overrides != null)
+            return KafkaHeaderCache.Encode(overrides);
+        if (_headers == null)
+            return null;
+        snapshot = _defaultHeaders?.Take(_headers);
+        return snapshot?.Encoded ?? KafkaHeaderCache.Encode(_headers);
     }
 
     public DetailedData<object>? Read(TimeSpan timeoutMs)
@@ -187,12 +258,7 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
                 Kafka = new Kafka
                 {
                     MessageKey = consumedResult.Message.Key,
-                    Headers = consumedResult
-                        .Message.Headers?.GroupBy(header => header.Key)
-                        .ToDictionary(
-                            group => group.Key,
-                            object? (group) => Encoding.UTF8.GetString(group.Last().GetValueBytes())
-                        ),
+                    Headers = DecodeHeaders(consumedResult.Message.Headers),
                 },
             },
             Timestamp = consumedResult.Message.Timestamp.UtcDateTime,
@@ -201,11 +267,26 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
             _consumer.Commit(consumedResult);
         else
         {
-            _pendingOffsets[consumedResult.TopicPartition] = consumedResult.Offset + 1;
+            var partition = (consumedResult.Topic, consumedResult.Partition);
+            if (_pendingPartition != partition)
+            {
+                StoreOffset();
+                _pendingPartition = partition;
+            }
+            _nextOffset = consumedResult.Offset + 1;
             if (++_pendingReceipts >= _commitBatchSize)
                 CommitPending(_consumer);
         }
         return data;
+    }
+
+    private void StoreOffset()
+    {
+        if (_pendingPartition is { } partition)
+        {
+            _pendingOffsets[partition] = _nextOffset;
+            _pendingPartition = null;
+        }
     }
 
     internal void CommitPending(
@@ -213,24 +294,108 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
         IEnumerable<TopicPartition>? partitions = null
     )
     {
-        var selected = partitions?.ToHashSet();
+        // A single partition needs no hash table or per-record TopicPartition.
+        if (partitions == null && _pendingOffsets.Count == 0 && _pendingPartition is { } current)
+        {
+            CommitSinglePartition(client, new TopicPartitionOffset(current.Topic, current.Partition, _nextOffset));
+            _pendingPartition = null;
+            _pendingReceipts = 0;
+            return;
+        }
+
+        StoreOffset();
+        if (_pendingOffsets.Count == 0)
+            return;
+
+        if (partitions == null)
+        {
+            var batch = new TopicPartitionOffset[_pendingOffsets.Count];
+            var index = 0;
+            foreach (var (partition, next) in _pendingOffsets)
+                batch[index++] = new TopicPartitionOffset(partition.Topic, partition.Partition, next);
+            client.Commit(batch);
+            _pendingOffsets.Clear();
+            _pendingReceipts = 0;
+            return;
+        }
+
+        var selected = partitions.Select(partition => (partition.Topic, partition.Partition)).ToHashSet();
         var offsets = _pendingOffsets
-            .Where(item => selected == null || selected.Contains(item.Key))
-            .Select(item => new TopicPartitionOffset(item.Key, item.Value))
+            .Where(item => selected.Contains(item.Key))
+            .Select(item => new TopicPartitionOffset(item.Key.Topic, item.Key.Partition, item.Value))
             .ToArray();
         if (offsets.Length == 0)
             return;
         client.Commit(offsets); // Keep pending offsets if the commit fails.
         foreach (var offset in offsets)
-            _pendingOffsets.Remove(offset.TopicPartition);
+            _pendingOffsets.Remove((offset.Topic, offset.Partition));
         if (_pendingOffsets.Count == 0)
             _pendingReceipts = 0;
     }
 
+    // Confluent may put the actual failure on a partition and report only Local_Partial outside.
+    private static Error CommitError(KafkaException failure, TopicPartitionOffset offset) =>
+        failure is TopicPartitionOffsetException { Results: [var result] }
+        && result.TopicPartitionOffset.Equals(offset)
+            ? result.Error
+            : failure.Error;
+
+    private void CommitSinglePartition(IConsumer<byte[]?, byte[]?> client, TopicPartitionOffset offset)
+    {
+        // A coordinator change can outlast the client's built-in retries. Only a fixed
+        // assignment keeps ownership across calls. A local queue timeout means the
+        // request was not sent. Do not treat an in-flight timeout the same way.
+        var batch = new[] { offset };
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                client.Commit(batch);
+                return;
+            }
+            catch (KafkaException error) when (
+                _assignedPartition != null
+                && attempt < 2
+                && !error.Error.IsFatal
+                && CommitError(error, offset) is { IsFatal: false } cause
+                && cause.Code is ErrorCode.GroupLoadInProgress
+                    or ErrorCode.GroupCoordinatorNotAvailable
+                    or ErrorCode.NotCoordinatorForGroup
+                    or ErrorCode.Local_TimedOutQueue
+            )
+            {
+                var delayMs = (attempt + 1) * 100;
+                _logger.LogWarning(
+                    "Kafka commit returned {ErrorCode}. Retrying commit for {TopicPartitionOffset} in {DelayMs} ms",
+                    cause.Code,
+                    offset,
+                    delayMs
+                );
+                // Keep the synchronous reader on its current receipt until the commit finishes.
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    internal void ReleasePartitions(IConsumer<byte[]?, byte[]?> client, TopicPartition[] partitions, bool lost)
+    {
+        // Never acknowledge records after ownership has changed, including after a failed revoke commit.
+        try
+        {
+            if (!lost)
+                CommitPending(client, partitions);
+        }
+        finally
+        {
+            ForgetPartitions(partitions);
+        }
+    }
+
     internal void ForgetPartitions(IEnumerable<TopicPartition> partitions)
     {
+        StoreOffset();
         foreach (var partition in partitions)
-            _pendingOffsets.Remove(partition);
+            _pendingOffsets.Remove((partition.Topic, partition.Partition));
         if (_pendingOffsets.Count == 0)
             _pendingReceipts = 0;
     }
@@ -257,18 +422,26 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
             retry++, Thread.Sleep(TimeSpan.FromMilliseconds(_messageSendRetriesIntervalMs!.Value))
         )
         {
+            // A full local queue may need a poll before another Produce will fit.
+            if (_manualPollIntervalMessages > 0 && retry > 1)
+                _producer!.Poll(TimeSpan.Zero);
+
             try
             {
                 _producer!.Produce(
-                    new TopicPartition(GetTopicName(dataToSend), new Partition(_partition!.Value)),
+                    GetDestination(dataToSend),
                     new Message<byte[]?, byte[]?>
                     {
                         Key = dataToSend.MetaData?.Kafka?.MessageKey ?? _defaultKafkaKey,
-                        Value = dataToSend.CastObjectData<byte[]>().Body, // Assumes data is byte[]
-                        Headers = GetHeaders(dataToSend),
+                        Value = dataToSend.GetByteBody(),
+                        Headers = GetHeaders(dataToSend, out var snapshot),
                     },
-                    _reportDeliveryErrors ? OnDelivery : null
+                    _deliveryHandler
                 );
+                // The built-in producer has copied the header bytes by this point.
+                if (snapshot != null)
+                    _defaultHeaders!.Return(snapshot);
+                // Poll outside the retry handler. A poll failure must never repeat an accepted send.
                 break;
             }
             catch (KafkaException produceException) when (retry <= _messageSendMaxRetries - 1)
@@ -284,12 +457,18 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
             }
         }
 
+        if (_manualPollIntervalMessages > 0 && _messageSendMaxRetries > 0 &&
+            Interlocked.Increment(ref _acceptedMessages) % _manualPollIntervalMessages == 0)
+            _producer!.Poll(TimeSpan.Zero);
         return dataToSend.CloneDetailed();
     }
 
     public void Connect()
     {
-        _consumer?.Subscribe(_topicName);
+        if (_assignedPartition == null)
+            _consumer?.Subscribe(_topicName);
+        else
+            _consumer!.Assign(_assignedPartition);
     }
 
     public void Disconnect()
@@ -308,7 +487,32 @@ public class KafkaTopicProtocol : IReader, ISender, IDisposable
                 _producer.Flush();
             ThrowDeliveryError();
         }
-        if (_consumer != null && _commitMode == KafkaCommitMode.Batched)
+        if (_assignedPartition != null)
+        {
+            var committed = false;
+            try
+            {
+                if (_commitMode == KafkaCommitMode.Batched)
+                    CommitPending(_consumer!);
+                committed = true;
+            }
+            finally
+            {
+                // The next assignment must never retry a failed final commit from this one.
+                _pendingPartition = null;
+                _pendingOffsets.Clear();
+                _pendingReceipts = 0;
+                try
+                {
+                    _consumer!.Unassign();
+                }
+                catch (KafkaException cleanup) when (!committed)
+                {
+                    _logger.LogWarning(cleanup, "Failed to unassign Kafka partition after the final commit failed");
+                }
+            }
+        }
+        else if (_consumer != null && _commitMode == KafkaCommitMode.Batched)
         {
             try
             {

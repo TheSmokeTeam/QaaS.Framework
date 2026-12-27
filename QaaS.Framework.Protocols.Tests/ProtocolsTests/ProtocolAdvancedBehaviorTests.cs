@@ -1268,7 +1268,7 @@ public class ProtocolAdvancedBehaviorTests
     public void RedisProtocol_AddToTransaction_CoversAllRedisDataTypes()
     {
         var method = typeof(QaaS.Framework.Protocols.Protocols.RedisProtocol).GetMethod(
-            "AddToRedisTransactionByRedisType",
+            "QueueCommand",
             BindingFlags.Instance | BindingFlags.NonPublic
         )!;
 
@@ -1280,7 +1280,7 @@ public class ProtocolAdvancedBehaviorTests
             );
 
             var transaction = new Mock<ITransaction>().Object;
-            var data = new Data<byte[]>
+            var data = new Data<object>
             {
                 Body = Encoding.UTF8.GetBytes("v"),
                 MetaData = new MetaData

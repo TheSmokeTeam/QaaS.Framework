@@ -21,6 +21,7 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
     private readonly double _filterSecondsBeforeRunStartTime;
     private readonly Dictionary<string, string>? _columnTypes;
     private readonly bool _parameterizeRows;
+    private readonly Lock _writeLock = new();
     private readonly bool _streamResults;
     private readonly string[]? _columnsToRead;
 
@@ -144,15 +145,28 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
     {
         var dataToSend = chunkDataToSend.ToList();
         var dataTable = GetDataTableFromRawDataChunk(dataToSend);
-        if (_columnTypes is { Count: > 0 })
-            InsertTypedChunkToTable(dataTable);
-        else
-            InsertChunkToTable(dataTable);
+        // Workers can prepare their own tables concurrently. Commands, COPY
+        // streams and transactions share this sender's single open connection.
+        lock (_writeLock)
+        {
+            if (_columnTypes is { Count: > 0 })
+                InsertTypedChunkToTable(dataTable);
+            else
+                InsertChunkToTable(dataTable);
+        }
         var chunkInsertionTime = DateTime.UtcNow;
         Logger.LogDebug("Finished sending chunk");
         return dataToSend
             .Select(message => message.CloneDetailed(chunkInsertionTime))
             .ToImmutableList();
+    }
+
+    private protected DetailedData<object> SendSingleRow(Data<object> item)
+    {
+        var row = GetDataTableFromRawDataChunk([item]);
+        lock (_writeLock)
+            RowInsertIntoTable(row);
+        return item.CloneDetailed();
     }
 
     public virtual void Connect()
@@ -233,27 +247,28 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
                 : DbConnection.CreateCommand();
         sqlCommand.CommandTimeout = CommandTimeoutSeconds;
 
+        if (chunkDataToSend.Rows.Count == 0)
+            return;
+
+        // The column order is fixed for the chunk. Reuse the SQL prefix while
+        // retaining one execution and a fresh parameter collection per row.
+        var names = chunkDataToSend.Columns.Cast<DataColumn>().Select(column => column.ColumnName);
+        var columns = string.Join(", ", names).TrimEnd(',', ' ');
+        var command = new StringBuilder($"INSERT INTO {TableName} ({columns}) VALUES (");
+        var prefixLength = command.Length;
         foreach (DataRow row in chunkDataToSend.Rows)
         {
             if (_parameterizeRows || _columnTypes is { Count: > 0 })
                 sqlCommand.Parameters.Clear();
-            // Build columns names and values as strings for INSERT INTO query VALUES
-            var columnNames = new StringBuilder();
-            var columnValues = new StringBuilder();
-            foreach (DataColumn col in chunkDataToSend.Columns)
-            {
-                columnNames.Append($"{col.ColumnName}, ");
-                columnValues.Append(
-                    $"{GetParsedSqlParameter(row[col], col.ColumnName, sqlCommand)}, "
-                );
-            }
 
-            var columnNamesAsString = columnNames.ToString().TrimEnd(',', ' ');
-            var columnValuesAsString = columnValues.ToString().TrimEnd(',', ' ');
+            command.Length = prefixLength;
+            foreach (DataColumn column in chunkDataToSend.Columns)
+                command.Append($"{GetParsedSqlParameter(row[column], column.ColumnName, sqlCommand)}, ");
 
-            var insertCommandText =
-                $"INSERT INTO {TableName} ({columnNamesAsString}) VALUES ({columnValuesAsString})";
-            sqlCommand.CommandText = insertCommandText;
+            while (command.Length > prefixLength && command[^1] is ',' or ' ')
+                command.Length--;
+
+            sqlCommand.CommandText = command.Append(')').ToString();
             sqlCommand.ExecuteNonQuery();
         }
     }
@@ -530,15 +545,16 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
                 json =
                     itemToSend.Body == null
                         ? null
-                        : JsonNode.Parse(JsonSerializer.Serialize(itemToSend.Body))?.AsObject();
+                        : JsonSerializer.SerializeToNode(itemToSend.Body)?.AsObject();
 
             if (json == null)
                 throw new ArgumentException("Can't send null json to sql table");
             var row = dataTable.NewRow();
-            foreach (var property in json.AsEnumerable())
+            foreach (var property in json)
             {
                 if (
-                    property.Value is JsonValue scalar
+                    !ReferenceEquals(dataTable.Locale, jsonNumberCulture)
+                    && property.Value is JsonValue scalar
                     && scalar.TryGetValue<JsonElement>(out var element)
                     && element.ValueKind == JsonValueKind.Number
                 )
@@ -563,8 +579,9 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
                 }
 
                 // String columns call ToString() without honoring DataTable.Locale.
-                row[property.Key] =
-                    dataTable.Columns[property.Key]!.DataType == typeof(string)
+                var column = dataTable.Columns[property.Key]!;
+                row[column] =
+                    column.DataType == typeof(string)
                     && propertyValue is IConvertible convertible
                     && convertible.GetTypeCode() is >= TypeCode.SByte and <= TypeCode.Decimal
                         ? convertible.ToString(dataTable.Locale)
@@ -612,8 +629,7 @@ public abstract class BaseSqlProtocol<TDbConnection> : IChunkReader, IChunkSende
             return "NULL";
         if (DateTime.TryParse(value.ToString(), out var time))
             return GetTimeFieldSqlFormat(time);
-        var regex = new Regex(udtRegexPattern);
-        if (regex.IsMatch(value.ToString()!))
+        if (Regex.IsMatch(value.ToString()!, udtRegexPattern))
             return value;
         return $"'{value}'";
     }

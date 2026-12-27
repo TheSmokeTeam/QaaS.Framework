@@ -7,7 +7,6 @@ using Elasticsearch.Net;
 using Microsoft.Extensions.Logging;
 using Nest;
 using QaaS.Framework.Protocols.ConfigurationObjects.Elastic;
-using QaaS.Framework.SDK.Extensions;
 using QaaS.Framework.SDK.Session;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.Serialization;
@@ -130,19 +129,17 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
                 );
             return descriptor;
         };
-        return ScrollRead(() => _elasticClient.Search(elasticSelector))
-            .Select(data => data.CastObjectDetailedData<object>());
+        return ScrollRead(() => _elasticClient.Search(elasticSelector));
     }
 
     public IEnumerable<DetailedData<object>> SendChunk(IEnumerable<Data<object>> chunkDataToSend)
     {
-        var bulkDescriptor = new BulkDescriptor();
         var toPublish = chunkDataToSend.ToList();
-        if (!toPublish.Any())
+        if (toPublish.Count == 0)
             return [];
 
-        // Create bulk descriptor from data
-        bulkDescriptor.IndexMany(toPublish.Select(data => NormalizeDocument(data.Body)).ToList());
+        var bulkDescriptor = new BulkDescriptor();
+        bulkDescriptor.IndexMany(toPublish.Select(data => NormalizeDocument(data.Body)));
 
         var bulkResponse = _elasticClient.Bulk(bulkDescriptor);
         var resultUtc = DateTime.UtcNow;
@@ -151,11 +148,12 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
                 $"Failed to publish documents batch to elastic index"
                     + $" {_senderConfiguration?.IndexName} \n {bulkResponse.DebugInformation}"
             );
-        _logger.LogDebug(
-            "Successfully published batch containing {BatchSize} documents to elastic index {ElasticIndex}",
-            toPublish.Count,
-            _senderConfiguration?.IndexName
-        );
+        if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Debug))
+            _logger.LogDebug(
+                "Successfully published batch containing {BatchSize} documents to elastic index {ElasticIndex}",
+                toPublish.Count,
+                _senderConfiguration?.IndexName
+            );
         return toPublish.Select(message => message.CloneDetailed(resultUtc));
     }
 
@@ -171,10 +169,8 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
     private static object? NormalizeElement(JsonElement value) =>
         value.ValueKind switch
         {
-            JsonValueKind.Object => value
-                .EnumerateObject()
-                .ToDictionary(item => item.Name, item => NormalizeElement(item.Value)),
-            JsonValueKind.Array => value.EnumerateArray().Select(NormalizeElement).ToArray(),
+            JsonValueKind.Object => NormalizeObject(value),
+            JsonValueKind.Array => NormalizeArray(value),
             JsonValueKind.String => value.GetString(),
             JsonValueKind.True => true,
             JsonValueKind.False => false,
@@ -193,6 +189,23 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
             ),
         };
 
+    private static Dictionary<string, object?> NormalizeObject(JsonElement value)
+    {
+        var properties = new Dictionary<string, object?>(value.GetPropertyCount());
+        foreach (var property in value.EnumerateObject())
+            properties.Add(property.Name, NormalizeElement(property.Value));
+        return properties;
+    }
+
+    private static object?[] NormalizeArray(JsonElement value)
+    {
+        var items = new object?[value.GetArrayLength()];
+        var index = 0;
+        foreach (var item in value.EnumerateArray())
+            items[index++] = NormalizeElement(item);
+        return items;
+    }
+
     public void Dispose()
     {
         _elasticClient.ClearScroll(cs => cs.ScrollId(_activeScrollIds.ToArray()));
@@ -210,14 +223,17 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
         _activeScrollIds.Add(scrollResponse.ScrollId);
         while (scrollResponse.Documents.Any())
         {
-            foreach (var document in scrollResponse.Documents)
+            foreach (object? document in scrollResponse.Documents)
             {
+                // Use one independent JSON snapshot for both the saved body and its timestamp.
+                var snapshot = JsonSerializer.SerializeToElement(document);
                 yield return new DetailedData<object>
                 {
-                    Body = JsonSerializer.SerializeToNode(document),
-                    MetaData = null,
+                    Body = snapshot.ValueKind == JsonValueKind.Object
+                        ? JsonObject.Create(snapshot)
+                        : JsonSerializer.SerializeToNode(snapshot),
                     Timestamp =
-                        GetUtcTimeFromDocument(document)
+                        ReadTimestamp(snapshot)
                         ?? throw new TargetException(
                             "Failed to get timestamp of queried data that matches "
                                 + $"{_readerConfiguration.MatchQueryString} from index pattern {_readerConfiguration.IndexPattern}"
@@ -249,7 +265,9 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
                 .Size(1)
         );
         var latestTimeDocument = searchResponse.Documents.FirstOrDefault();
-        var latestTime = GetUtcTimeFromDocument(latestTimeDocument) as DateTime?;
+        var latestTime = latestTimeDocument is null
+            ? null
+            : ReadTimestamp(JsonSerializer.SerializeToElement((object)latestTimeDocument));
         if (searchResponse.IsValid && latestTime is not null)
         {
             if (latestTime.Value.Kind != DateTimeKind.Unspecified)
@@ -322,13 +340,11 @@ public class ElasticProtocol : IChunkReader, IChunkSender, IDisposable
         } while (milliSecondsSinceLastElasticIndexInsertion < timeout.TotalMilliseconds);
     }
 
-    private DateTime? GetUtcTimeFromDocument(dynamic? document)
+    private DateTime? ReadTimestamp(JsonElement document)
     {
-        if (document == null)
+        if (document.ValueKind == JsonValueKind.Null)
             return null;
-        var pathResults = (
-            (JsonDocument?)JsonSerializer.SerializeToDocument(document)
-        )?.SelectToken(_readerConfiguration.TimestampField);
+        var pathResults = document.SelectToken(_readerConfiguration.TimestampField);
         var dateTimeValue = pathResults.GetValueOrDefault().GetDateTime();
         return pathResults is null ? null : dateTimeValue.ToUniversalTime();
     }

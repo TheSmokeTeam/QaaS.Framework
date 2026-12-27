@@ -22,6 +22,15 @@ public record PrometheusFetcherConfig : IFetcherConfig
      DefaultValue(120_000)]
     public uint TimeoutMs { get; set; } = 120_000;
 
+    /// <summary>
+    /// Accept numeric Unix timestamps with a fractional part in query_range samples.
+    /// Keeps the whole-second validation used by existing collectors unless enabled.
+    /// </summary>
+    [DefaultValue(false),
+     Description("Accept fractional Unix seconds from Prometheus. Enable for sub-second resolution or when the " +
+                 "collection start time falls between whole seconds. Use decimal notation with at most seven digits of fractional precision.")]
+    public bool AllowFractionalTimestamps { get; set; }
+
     [Description("The api key for interacting with prometheus")]
     public string? ApiKey { get; set; }
 }

@@ -160,7 +160,8 @@ public class S3Client : IS3Client
         S3Extentions.RunS3OperationWithRetryMechanism(() =>
             {
                 using var response = Client.GetObjectAsync(bucketName, s3ObjectMetadata.Key, null).GetAwaiter().GetResult();
-                var retrievedObjectFromS3 = ReadObjectStreamToByteArray(response.ResponseStream, s3ObjectMetadata.Key);
+                var retrievedObjectFromS3 = ReadObjectStreamToByteArray(
+                    response.ResponseStream, s3ObjectMetadata.Key, s3ObjectMetadata.Size);
                 retrievedObject = new KeyValuePair<S3Object, byte[]?>(s3ObjectMetadata, retrievedObjectFromS3);
                 return retrievedObjectFromS3;
             }, $"Retrieved s3 object {s3ObjectMetadata.Key} in bucket {bucketName}",
@@ -283,7 +284,7 @@ public class S3Client : IS3Client
     /// Copies the raw response stream into memory without decoding it first so binary payloads remain
     /// safe for downstream deserializers.
     /// </summary>
-    private byte[]? ReadObjectStreamToByteArray(Stream? objectStream, string? objectKey)
+    private byte[]? ReadObjectStreamToByteArray(Stream? objectStream, string? objectKey, long? expectedSize)
     {
         if (objectStream == null)
         {
@@ -299,13 +300,20 @@ public class S3Client : IS3Client
             return null;
         }
 
-        using var memoryStream = new MemoryStream();
+        // Treat the listing as a capacity hint only. Objects can change between LIST
+        // and GET. Do not reserve unbounded memory based on a remote size.
+        var capacity = expectedSize is > 0 and <= 1024 * 1024 ? (int)expectedSize.Value : 0;
+        using var memoryStream = new MemoryStream(capacity);
         objectStream.CopyTo(memoryStream);
         _logger?.LogDebug(
             "Copied {ByteCount} bytes from S3 object {S3ObjectKey} into memory.",
             memoryStream.Length,
             objectKey);
-        return memoryStream.ToArray();
+        // The stream is private and will not be written again. Only return an exact
+        // fit, never unused capacity, even when the listing size was stale.
+        return memoryStream.Length == memoryStream.Capacity
+            ? memoryStream.GetBuffer()
+            : memoryStream.ToArray();
     }
 }
 
