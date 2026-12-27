@@ -1,10 +1,11 @@
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.Serialization;
 using Renci.SshNet;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Protocols;
 
 /// <summary>Streams binary dumpcap output over SSH without staging a capture file.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />

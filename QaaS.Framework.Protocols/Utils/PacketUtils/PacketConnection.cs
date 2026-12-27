@@ -1,13 +1,56 @@
 using System.Diagnostics;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 using Renci.SshNet;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Utils.PacketUtils;
 
-/// <summary>Uses OpenSSH to match the Runner's trusted host entries, including hashed names.</summary>
-internal static class PacketKnownHosts
+/// <summary>Opens one authenticated, host-key verified SSH connection per action.</summary>
+internal static class PacketConnection
 {
+    /// <summary>Authenticates the action after checking the host against the Runner account's known_hosts file.</summary>
+    internal static SshClient Connect(BasePacketConfig config)
+    {
+        var auth = new List<AuthenticationMethod>();
+        if (!string.IsNullOrWhiteSpace(config.Password))
+            auth.Add(new PasswordAuthenticationMethod(config.Username, config.Password));
+        if (!string.IsNullOrWhiteSpace(config.PrivateKeyPath))
+        {
+            var key = string.IsNullOrWhiteSpace(config.PrivateKeyPassphrase)
+                ? new PrivateKeyFile(config.PrivateKeyPath)
+                : new PrivateKeyFile(config.PrivateKeyPath, config.PrivateKeyPassphrase);
+            auth.Add(new PrivateKeyAuthenticationMethod(config.Username, key));
+        }
+
+        var timeout = TimeSpan.FromSeconds(config.CommandTimeoutSeconds);
+        var client = new SshClient(
+            new ConnectionInfo(config.Host, config.Port, config.Username, auth.ToArray())
+            {
+                Timeout = timeout,
+            }
+        )
+        {
+            KeepAliveInterval = timeout,
+        };
+        try
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(home))
+                throw new InvalidOperationException(
+                    "Cannot locate the Runner account's SSH user profile."
+                );
+            ConfigureKnownHosts(client, Path.Combine(home, ".ssh", "known_hosts"));
+            client.Connect();
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Restricts negotiation to recognized, non-revoked keys for this host and port.</summary>
-    internal static void Configure(SshClient client, string path)
+    internal static void ConfigureKnownHosts(SshClient client, string path)
     {
         var connection = client.ConnectionInfo;
         var host = connection.Host.ToLowerInvariant();
@@ -15,7 +58,7 @@ internal static class PacketKnownHosts
         var keys = new List<(string Type, string Key)>();
         var revoked = new HashSet<string>();
 
-        foreach (var line in Lookup(endpoint, path, connection.Timeout))
+        foreach (var line in LookupKnownHosts(endpoint, path, connection.Timeout))
         {
             var fields = line.Split([' ', '\t'], 5, StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length >= 4 && fields[0] == "@revoked")
@@ -46,7 +89,8 @@ internal static class PacketKnownHosts
         };
     }
 
-    private static string[] Lookup(string endpoint, string path, TimeSpan timeout)
+    /// <summary>Uses OpenSSH to match plain and hashed host entries within the connection timeout.</summary>
+    private static string[] LookupKnownHosts(string endpoint, string path, TimeSpan timeout)
     {
         if (!File.Exists(path))
             throw new FileNotFoundException(

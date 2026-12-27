@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using QaaS.Framework.Configurations;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
-using QaaS.Framework.Protocols.Protocols.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 

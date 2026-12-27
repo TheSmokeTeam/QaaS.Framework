@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
-using QaaS.Framework.Protocols.Protocols.Packet;
+using QaaS.Framework.Protocols.Protocols;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 using QaaS.Framework.SDK.Session.DataObjects;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
@@ -23,7 +24,8 @@ public class PacketSenderTests
             ReplayDurationSeconds = seconds,
         };
 
-        Assert.That(PacketReplaySchedule.GetReplayLimit(config), Is.EqualTo(expected));
+        using var sender = new PacketSenderProtocol(config, NullLogger.Instance);
+        Assert.That(sender.RemainingItems, Is.EqualTo(expected));
     }
 
     [TestCase(null)]
@@ -35,7 +37,8 @@ public class PacketSenderTests
             ReplayPacketCount = count,
             ReplayDurationSeconds = 2,
         };
-        Assert.That(PacketReplaySchedule.GetReplayLimit(config), Is.EqualTo(count));
+        using var sender = new PacketSenderProtocol(config, NullLogger.Instance);
+        Assert.That(sender.RemainingItems, Is.EqualTo(count));
     }
 
     [TestCase("Successful packets: 4\nFailed packets: 0\nTruncated packets: 0", 4, false, 4)]
@@ -99,20 +102,20 @@ public class PacketSenderTests
             NullLogger.Instance
         )
         {
-            Schedule = { Clock = clock },
+            Clock = clock,
         };
         sender.SendBurst(Enumerable.Repeat(Frame(), count), default, _ =>
             Replay(count, onExit: () => clock.Milliseconds = confirmation)
         );
         Assert.That(
-            sender.Schedule.NextBurstDelay,
+            sender.NextBurstDelay,
             Is.EqualTo(TimeSpan.FromMilliseconds(next - confirmation))
         );
         clock.Milliseconds = next + 100;
-        Assert.That(sender.Schedule.NextBurstDelay, Is.EqualTo(TimeSpan.Zero));
+        Assert.That(sender.NextBurstDelay, Is.EqualTo(TimeSpan.Zero));
         sender.SendBurst([Frame()], default, _ => Replay(1));
         Assert.That(
-            sender.Schedule.NextBurstDelay,
+            sender.NextBurstDelay,
             Is.EqualTo(
                 TimeSpan.FromMilliseconds(Math.Max(pause, rate.HasValue ? 1000 / rate.Value : 0))
             )
@@ -128,7 +131,7 @@ public class PacketSenderTests
             NullLogger.Instance
         )
         {
-            Schedule = { Clock = clock },
+            Clock = clock,
         };
         sender.SendBurst([Frame()], default, _ =>
             Replay(1, onExit: () => clock.Milliseconds = 600)
@@ -139,7 +142,7 @@ public class PacketSenderTests
             ),
             Is.Empty
         );
-        Assert.That(sender.Schedule.RemainingItems, Is.Zero);
+        Assert.That(sender.RemainingItems, Is.Zero);
     }
 
     [Test]
@@ -151,7 +154,7 @@ public class PacketSenderTests
             NullLogger.Instance
         )
         {
-            Schedule = { Clock = clock },
+            Clock = clock,
         };
         Assert.Throws<IOException>(() =>
             sender.SendBurst([Frame(), Frame()], default, _ =>
@@ -169,7 +172,7 @@ public class PacketSenderTests
         );
         var sent = sender.SendBurst([Frame(), Frame()], default, _ => Replay(1, 124));
         Assert.That(sent, Has.Count.EqualTo(1));
-        Assert.That(sender.Schedule.RemainingItems, Is.Zero);
+        Assert.That(sender.RemainingItems, Is.Zero);
     }
 
     [TestCase("", 124)]
@@ -216,7 +219,7 @@ public class PacketSenderTests
             NullLogger.Instance
         );
         sender.SendBurst([Frame(), Frame(), Frame()], default, _ => Replay(3));
-        Assert.That(sender.Schedule.RemainingItems, Is.EqualTo(2));
+        Assert.That(sender.RemainingItems, Is.EqualTo(2));
         IEnumerable<Data<object>> Tail()
         {
             yield return Frame();
@@ -261,7 +264,7 @@ public class PacketSenderTests
             await active;
         }
 
-        Assert.That(sender.Schedule.RemainingItems, Is.Zero);
+        Assert.That(sender.RemainingItems, Is.Zero);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         Assert.That(sender.SendBurst([Frame()], deadline.Token, _ => Replay(1)), Is.Empty);
     }
@@ -301,18 +304,26 @@ public class PacketSenderTests
     [Test]
     public void RecordedReplay_ExcludesFramesAtAndAfterDeadline()
     {
-        var schedule = new PacketReplaySchedule(
-            new PacketSenderConfig { ReplayDurationSeconds = 2 }
+        using var sender = new PacketSenderProtocol(
+            new PacketSenderConfig { ReplayDurationSeconds = 2, CommandTimeoutSeconds = 3 },
+            NullLogger.Instance
         );
-        var offsets = new List<TimeSpan>
-        {
-            TimeSpan.Zero,
-            TimeSpan.FromMilliseconds(500),
-            TimeSpan.FromSeconds(2),
-            TimeSpan.FromSeconds(2),
-        };
-        var (limit, expected) = schedule.SelectBurst(offsets.Count, offsets, schedule.Remaining);
-        Assert.That(limit, Is.EqualTo(2));
-        Assert.That(expected, Is.EqualTo(TimeSpan.FromMilliseconds(500)));
+        var frames = new[] { 0, 500, 2000, 2500 }.Select(ms =>
+            Frame() with
+            {
+                MetaData = new()
+                {
+                    Packet = new() { TimestampUtc = DateTime.UnixEpoch.AddMilliseconds(ms) },
+                },
+            }
+        );
+        var command = Replay(2);
+
+        var confirmed = sender.SendBurst(frames, default, _ => command);
+
+        var staged = ((MemoryStream)command.Input).ToArray();
+        Assert.That(staged.AsSpan().EndsWith("2000 2\n"u8), Is.True);
+        Assert.That(command.FinishTimeout, Is.EqualTo(TimeSpan.FromMilliseconds(3500)));
+        Assert.That(confirmed, Has.Count.EqualTo(2));
     }
 }

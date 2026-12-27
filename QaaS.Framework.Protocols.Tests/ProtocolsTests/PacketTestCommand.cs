@@ -1,4 +1,4 @@
-using QaaS.Framework.Protocols.Protocols.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 
@@ -8,6 +8,7 @@ internal sealed class PacketTestCommand(Stream output) : IPacketCommand
     public Stream Input { get; } = new MemoryStream();
     public Stream Output => output;
     public bool Active { get; set; } = true;
+    internal TimeSpan FinishTimeout { get; private set; }
     internal bool Interrupted { get; private set; }
     internal bool Disposed { get; private set; }
     internal Action? OnInterrupt { get; init; }
@@ -27,6 +28,7 @@ internal sealed class PacketTestCommand(Stream output) : IPacketCommand
     )
     {
         token.ThrowIfCancellationRequested();
+        FinishTimeout = timeout;
         return Exit();
     }
 

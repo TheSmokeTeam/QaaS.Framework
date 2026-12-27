@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Utils.PacketUtils;
 
 internal static class PacketHeaders
 {

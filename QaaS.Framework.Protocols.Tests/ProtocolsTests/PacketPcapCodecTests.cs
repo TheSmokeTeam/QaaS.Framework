@@ -1,7 +1,6 @@
-using QaaS.Framework.Protocols.Protocols.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.SDK.Session.MetaDataObjects;
-using PacketMetadata = QaaS.Framework.SDK.Session.MetaDataObjects.Packet;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 
@@ -22,9 +21,9 @@ public class PacketPcapCodecTests
         var item = new Data<object>
         {
             Body = new byte[] { 1, 2 },
-            MetaData = new QaaS.Framework.SDK.Session.MetaDataObjects.MetaData
+            MetaData = new MetaData
             {
-                Packet = new QaaS.Framework.SDK.Session.MetaDataObjects.Packet
+                Packet = new Packet
                 {
                     CapturedLength = captured,
                     OriginalLength = original,
@@ -206,7 +205,7 @@ public class PacketPcapCodecTests
             Body = new byte[] { 1, 2, 3 },
             MetaData = new MetaData
             {
-                Packet = new PacketMetadata { TimestampUtc = timestamp, OriginalLength = 3 },
+                Packet = new Packet { TimestampUtc = timestamp, OriginalLength = 3 },
             },
         };
 
@@ -230,7 +229,7 @@ public class PacketPcapCodecTests
                 Body = new byte[] { 1 },
                 MetaData = new MetaData
                 {
-                    Packet = new PacketMetadata
+                    Packet = new Packet
                     {
                         TimestampUtc = ms is { } value ? first.AddMilliseconds(value) : null,
                     },

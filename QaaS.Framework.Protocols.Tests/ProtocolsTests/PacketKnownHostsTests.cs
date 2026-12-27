@@ -1,4 +1,4 @@
-using QaaS.Framework.Protocols.Protocols.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
@@ -24,7 +24,7 @@ public class PacketKnownHostsTests
         File.WriteAllText(_file, $"{entry} {Key} test bench\n");
         using var client = new SshClient("bench", port, "user", "password");
 
-        PacketKnownHosts.Configure(client, _file);
+        PacketConnection.ConfigureKnownHosts(client, _file);
 
         Assert.That(
             client.ConnectionInfo.HostKeyAlgorithms.Keys,
@@ -41,7 +41,9 @@ public class PacketKnownHostsTests
         File.WriteAllText(_file, $"{entry} {Key}\n");
         using var client = new SshClient("bench", "user", "password");
 
-        Assert.Throws<InvalidOperationException>(() => PacketKnownHosts.Configure(client, _file));
+        Assert.Throws<InvalidOperationException>(() =>
+            PacketConnection.ConfigureKnownHosts(client, _file)
+        );
     }
 
     [Test]
@@ -50,6 +52,8 @@ public class PacketKnownHostsTests
         File.WriteAllText(_file, $"bench {Key}\n@revoked * {Key}\n");
         using var client = new SshClient("bench", "user", "password");
 
-        Assert.Throws<InvalidOperationException>(() => PacketKnownHosts.Configure(client, _file));
+        Assert.Throws<InvalidOperationException>(() =>
+            PacketConnection.ConfigureKnownHosts(client, _file)
+        );
     }
 }

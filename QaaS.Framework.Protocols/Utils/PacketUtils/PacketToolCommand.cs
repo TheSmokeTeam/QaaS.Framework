@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Utils.PacketUtils;
 
 /// <summary>Launch command and optional length-delimited UTF-8 settings written before binary stdin.</summary>
 internal sealed record PacketToolCommand(string Command, byte[] Settings)

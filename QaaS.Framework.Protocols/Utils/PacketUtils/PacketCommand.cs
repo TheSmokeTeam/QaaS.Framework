@@ -3,7 +3,7 @@ using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using Renci.SshNet;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Utils.PacketUtils;
 
 /// <summary>Owns a single SSH command. The action owns the underlying connection.</summary>
 internal sealed class PacketCommand : IPacketCommand
@@ -16,6 +16,7 @@ internal sealed class PacketCommand : IPacketCommand
     public Stream Output => _command.OutputStream;
     public bool Active => !_execution.IsCompleted && _command.ExitStatus == null;
 
+    /// <summary>Starts one remote tool and writes any settings before handing the streams to the action.</summary>
     internal PacketCommand(
         SshClient client,
         PacketToolCommand tool,

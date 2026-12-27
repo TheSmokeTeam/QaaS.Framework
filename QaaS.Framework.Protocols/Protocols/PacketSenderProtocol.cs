@@ -3,11 +3,12 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Utils.PacketUtils;
 using QaaS.Framework.SDK.Session.DataObjects;
 using QaaS.Framework.Serialization;
 using Renci.SshNet;
 
-namespace QaaS.Framework.Protocols.Protocols.Packet;
+namespace QaaS.Framework.Protocols.Protocols;
 
 /// <summary>Stages and replays packet bursts with tcpreplay over SSH.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
@@ -17,8 +18,47 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
 {
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private SshClient? _client;
-    internal PacketReplaySchedule Schedule { get; } = new(configuration);
+    private long? _firstDispatch;
+    private TimeSpan _nextDispatch;
+    private long _sent;
+    private bool _finished;
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
     private TimeSpan SetupTimeout => TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
+
+    private TimeSpan Elapsed =>
+        _firstDispatch is { } start ? Clock.GetElapsedTime(start) : TimeSpan.Zero;
+    private TimeSpan RemainingDuration =>
+        configuration.ReplayDurationSeconds is { } seconds
+            ? TimeSpan.FromSeconds(seconds) - Elapsed
+            : TimeSpan.MaxValue;
+
+    /// <summary>Applies the smaller of the configured count and the timed fixed-rate limit across all chunks.</summary>
+    internal long? RemainingItems
+    {
+        get
+        {
+            if (_finished || RemainingDuration <= TimeSpan.Zero)
+                return 0;
+
+            long? limit = configuration.ReplayPacketCount;
+            if (
+                configuration.ReplayDurationSeconds is { } seconds
+                && configuration.ReplayRatePacketsPerSecond is { } rate
+            )
+            {
+                var timed = (long)seconds * rate;
+                limit = Math.Min(limit ?? timed, timed);
+            }
+            return limit - _sent;
+        }
+    }
+
+    /// <summary>Subtracts time already spent on action policies and staging from the next wait.</summary>
+    internal TimeSpan NextBurstDelay =>
+        (_nextDispatch - Elapsed) is { Ticks: > 0 } delay ? delay : TimeSpan.Zero;
+
+    private bool CanDispatch => RemainingItems != 0 && NextBurstDelay < RemainingDuration;
 
     /// <summary>Returns null because frames remain binary.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
@@ -31,7 +71,10 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         if (_client != null)
             throw new InvalidOperationException("Packet sender already connected.");
         _client = PacketConnection.Connect(configuration);
-        Schedule.Reset();
+        _firstDispatch = null;
+        _nextDispatch = TimeSpan.Zero;
+        _sent = 0;
+        _finished = false;
     }
 
     /// <summary>Replays a chunk using the normal one-confirmation-per-item publisher contract.</summary>
@@ -87,9 +130,9 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
     )
     {
         token.ThrowIfCancellationRequested();
-        if (!Schedule.CanDispatch)
+        if (!CanDispatch)
             return [];
-        if (Schedule.RemainingItems is { } remaining && remaining < int.MaxValue)
+        if (RemainingItems is { } remaining && remaining < int.MaxValue)
             source = source.Take((int)remaining);
         var data = source.ToList();
         if (data.Count == 0)
@@ -109,33 +152,32 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
                 ? new List<TimeSpan>(data.Count)
                 : null;
         PacketPcapCodec.Write(pcap, data, offsets);
-        if (!Schedule.CanDispatch)
+        if (!CanDispatch)
             return [];
         using var command = start(PacketToolCommand.Replay(configuration, pcap.Length));
         try
         {
             Upload(command, pcap, token);
         }
-        catch (TimeoutException) when (Schedule.Remaining <= TimeSpan.Zero)
+        catch (TimeoutException) when (RemainingDuration <= TimeSpan.Zero)
         {
             return [];
         }
 
-        Schedule.WaitForNextBurst(token);
-        if (!Schedule.CanDispatch)
+        WaitForNextBurst(token);
+        if (!CanDispatch)
             return [];
         var count = Replay(command, data.Count, offsets, token);
-        var confirmed = Schedule.Clock.GetUtcNow().UtcDateTime;
+        var confirmed = Clock.GetUtcNow().UtcDateTime;
         return data.Take(count).Select(item => item.CloneDetailed(confirmed)).ToArray();
     }
 
     /// <summary>Waits for the staging acknowledgement before sending any dispatch instruction.</summary>
     private void Upload(IPacketCommand command, MemoryStream pcap, CancellationToken token)
     {
+        var remaining = RemainingDuration;
         var timeout =
-            Schedule.Started && Schedule.Remaining < SetupTimeout
-                ? Schedule.Remaining
-                : SetupTimeout;
+            _firstDispatch.HasValue && remaining < SetupTimeout ? remaining : SetupTimeout;
         PacketCommand.Stage(
             () =>
             {
@@ -151,6 +193,19 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         );
     }
 
+    /// <summary>Waits only for the portion of the interval left after staging and action policies.</summary>
+    private void WaitForNextBurst(CancellationToken token)
+    {
+        while (CanDispatch && NextBurstDelay is { Ticks: > 0 } delay)
+        {
+            token.WaitHandle.WaitOne(
+                (int)Math.Min(int.MaxValue, Math.Ceiling(delay.TotalMilliseconds))
+            );
+            token.ThrowIfCancellationRequested();
+        }
+        token.ThrowIfCancellationRequested();
+    }
+
     /// <summary>Uses the earlier of the recorded or fixed-rate frame limit and the replay deadline.</summary>
     private int Replay(
         IPacketCommand command,
@@ -159,13 +214,13 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         CancellationToken token
     )
     {
-        var remaining = Schedule.Remaining;
+        var remaining = RemainingDuration;
         if (remaining <= TimeSpan.Zero)
             return 0;
-        var (limit, expected) = Schedule.SelectBurst(frameCount, replayOffsets, remaining);
+        var (limit, expected) = SelectBurst(frameCount, replayOffsets, remaining);
 
         // Recorded timing can require scanning a large burst. Refresh the budget before dispatch.
-        remaining = Schedule.Remaining;
+        remaining = RemainingDuration;
         if (remaining <= TimeSpan.Zero)
             return 0;
         var budget = configuration.ReplayDurationSeconds.HasValue
@@ -175,7 +230,10 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         var instruction = Encoding.ASCII.GetBytes(
             FormattableString.Invariant($"{budget} {limit}\n")
         );
-        var dispatch = Schedule.Dispatch();
+
+        // Start the replay budget after the first upload. Later staging and policy waits count against it.
+        _firstDispatch ??= Clock.GetTimestamp();
+        var dispatch = Elapsed;
         PacketCommand.Stage(
             () =>
             {
@@ -191,7 +249,8 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
             token,
             readOutput: true
         );
-        var confirmation = Schedule.Elapsed;
+        var confirmation = Elapsed;
+
         // A delayed response alone never proves a cutoff. The wrapper reports its own timeout as 124.
         var cutoff = budget > 0 && result.Status == 124;
         if (result.Status != 0 && !cutoff)
@@ -199,14 +258,67 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
                 $"tcpreplay failed with exit status {result.Status}. {result.Error}"
             );
         var count = ConfirmedCount(result.Output + "\n" + result.Error, limit, cutoff);
-        Schedule.Confirm(dispatch, confirmation, count, cutoff || limit < frameCount);
+        RecordConfirmation(dispatch, confirmation, count, cutoff || limit < frameCount);
+        return count;
+    }
+
+    /// <summary>Charges only confirmed frames and stops if another burst cannot start before the deadline.</summary>
+    private void RecordConfirmation(
+        TimeSpan dispatch,
+        TimeSpan confirmation,
+        int count,
+        bool cutoff
+    )
+    {
+        _sent += count;
+        _nextDispatch = NextDispatch(dispatch, confirmation, count);
+        _finished =
+            cutoff
+            || (
+                configuration.ReplayDurationSeconds is { } seconds
+                && _nextDispatch >= TimeSpan.FromSeconds(seconds)
+            );
         logger.LogDebug(
             "Confirmed {Count} packets on {Interface}.",
             count,
             configuration.TransmitInterface
         );
-        return count;
     }
+
+    /// <summary>Chooses a prefix which can start within the current duration budget.</summary>
+    private (int Limit, TimeSpan Expected) SelectBurst(
+        int frameCount,
+        List<TimeSpan>? replayOffsets,
+        TimeSpan remaining
+    )
+    {
+        if (configuration.ReplayRatePacketsPerSecond is { } rate)
+        {
+            var count = (int)Math.Min(frameCount, Math.Ceiling(remaining.TotalSeconds * rate));
+            return (count, Interval(count, rate));
+        }
+
+        var offsets = replayOffsets!;
+        var limit = offsets.FindIndex(offset => offset >= remaining);
+        if (limit < 0)
+            limit = frameCount;
+        return (limit, offsets[limit - 1]);
+    }
+
+    /// <summary>Overlaps the pause with rate pacing. A delayed remote start still leaves one full interval after confirmation.</summary>
+    private TimeSpan NextDispatch(TimeSpan dispatch, TimeSpan confirmation, int count)
+    {
+        var pause = TimeSpan.FromMilliseconds(configuration.BurstPauseMs);
+        if (configuration.ReplayRatePacketsPerSecond is not { } rate)
+            return confirmation + pause;
+        var interval = Interval(1, rate);
+        var afterConfirmation = confirmation + (pause > interval ? pause : interval);
+        var afterDispatch = dispatch + Interval(count, rate);
+        return afterDispatch > afterConfirmation ? afterDispatch : afterConfirmation;
+    }
+
+    private static TimeSpan Interval(int frames, int rate) =>
+        TimeSpan.FromTicks(((long)frames * TimeSpan.TicksPerSecond + rate - 1) / rate);
 
     /// <summary>Requires one consistent set of counters even for a tool stopped at its deadline.</summary>
     internal static int ConfirmedCount(string text, int requested, bool timedOut)

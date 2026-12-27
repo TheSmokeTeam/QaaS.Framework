@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
+using QaaS.Framework.Protocols.Protocols;
 using QaaS.Framework.Protocols.Protocols.Factories;
-using QaaS.Framework.Protocols.Protocols.Packet;
 
 namespace QaaS.Framework.Protocols.Tests.ProtocolsTests;
 
