@@ -132,6 +132,88 @@ public class PacketReaderTests
         Assert.That(command.Disposed, Is.True);
     }
 
+    private sealed class OpenPipe(byte[] bytes, ManualResetEventSlim interrupted)
+        : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (Position == Length && !interrupted.Wait(TimeSpan.FromSeconds(2)))
+                Assert.Fail("Reader left the capture running.");
+            return base.Read(buffer);
+        }
+    }
+
+    [TestCase(24, 0)]
+    [TestCase(41, 1)]
+    [TestCase(58, 2)]
+    public void Read_IdleAtRecordBoundaryStopsCaptureAndReturnsCompleteFrames(int bytes, int count)
+    {
+        using var reader = Reader();
+        using var interrupted = new ManualResetEventSlim();
+        var command = new PacketTestCommand(new OpenPipe(Capture()[..bytes], interrupted))
+        {
+            OnInterrupt = interrupted.Set,
+            Exit = () => throw new AssertionException("Unexpected wait for interrupted tool"),
+        };
+        reader.StartCapture(command, default);
+        Assert.That(reader.ReadChunk(TimeSpan.FromMilliseconds(75)).Count(), Is.EqualTo(count));
+        Assert.That(((MemoryStream)command.Input).ToArray(), Is.EqualTo("\n"u8.ToArray()));
+        Assert.That(command.Interrupted, Is.True);
+        Assert.That(command.Disposed, Is.True);
+    }
+
+    [Test]
+    public void Read_IdleDeadlinePreservesAnAlreadyReportedFailure()
+    {
+        using var reader = Reader();
+        using var interrupted = new ManualResetEventSlim();
+        var command = new PacketTestCommand(new OpenPipe(Capture()[..24], interrupted))
+        {
+            OnInterrupt = interrupted.Set,
+            Exit = () => ("", "interface disconnected", 2),
+        };
+        reader.StartCapture(command, default);
+        command.Active = false;
+        var error = Assert.Throws<IOException>(() =>
+            reader.ReadChunk(TimeSpan.FromMilliseconds(75)).ToArray()
+        );
+        Assert.That(error!.Message, Does.Contain("interface disconnected"));
+        Assert.That(command.Disposed, Is.True);
+    }
+
+    [Test]
+    public void Read_CancellationBetweenFramesIsNotIdleCompletion()
+    {
+        using var reader = Reader();
+        using var stop = new CancellationTokenSource();
+        var command = new PacketTestCommand(new DelayedPipe(Capture()[..24], stop.Cancel));
+        reader.StartCapture(command, default);
+        Assert.Throws<OperationCanceledException>(() =>
+            reader.ReadChunk(TimeSpan.FromSeconds(1), stop.Token).ToArray()
+        );
+        Assert.That(command.Interrupted, Is.True);
+        Assert.That(command.Disposed, Is.True);
+    }
+
+    [TestCase(25)]
+    [TestCase(40)]
+    public void Read_TimeoutInRecordHeaderOrBodyIsStillAnError(int bytes)
+    {
+        using var reader = Reader();
+        using var interrupted = new ManualResetEventSlim();
+        var command = new PacketTestCommand(new OpenPipe(Capture()[..bytes], interrupted))
+        {
+            OnInterrupt = interrupted.Set,
+        };
+        reader.StartCapture(command, default);
+        Assert.Throws<TimeoutException>(() =>
+            reader.ReadChunk(TimeSpan.FromMilliseconds(75)).ToArray()
+        );
+        Assert.That(command.Disposed, Is.True);
+    }
+
     [Test]
     public void Read_PolicyStopAfterToolFailurePreservesExitAndClosesCapture()
     {

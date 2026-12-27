@@ -15,6 +15,8 @@ internal sealed class PacketTestCommand(Stream output) : IPacketCommand
     internal Func<(string Output, string Error, int Status)> Exit { get; init; } =
         () => ("", "", 0);
 
+    public void InterruptRead() => Interrupt();
+
     public void Interrupt()
     {
         Interrupted = true;

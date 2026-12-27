@@ -12,6 +12,9 @@ internal interface IPacketCommand : IDisposable
     /// <summary>Indicates that the remote command has not reported an exit.</summary>
     bool Active { get; }
 
+    /// <summary>Releases a pending capture read without disconnecting the SSH channel.</summary>
+    void InterruptRead();
+
     /// <summary>Unblocks a pending transfer when its deadline expires or the action is cancelled.</summary>
     void Interrupt();
 

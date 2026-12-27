@@ -57,7 +57,10 @@ internal sealed class PacketCommand : IPacketCommand
         }
     }
 
-    /// <summary>Releases a blocked synchronous pipe read or write on this action's connection.</summary>
+    /// <summary>Unblocks the SSH.NET pipe while keeping stdin available for orderly shutdown.</summary>
+    public void InterruptRead() => Output.Dispose();
+
+    /// <summary>Interrupts a transfer that may be blocked writing to SSH.</summary>
     public void Interrupt()
     {
         try

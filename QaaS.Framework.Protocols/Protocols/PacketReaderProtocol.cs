@@ -63,7 +63,7 @@ public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogg
         {
             PacketCommand.Stage(
                 () => _header = PacketPcapCodec.ReadHeader(command.Output),
-                command.Interrupt,
+                command.InterruptRead,
                 CommandTimeout,
                 token
             );
@@ -85,10 +85,11 @@ public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogg
     public IEnumerable<DetailedData<object>> ReadChunk(TimeSpan timeout) =>
         ReadChunk(timeout, CancellationToken.None);
 
-    /// <summary>Reads one complete record at a time until dumpcap exits.</summary>
+    /// <summary>Reads complete records until dumpcap exits or capture is idle.</summary>
     /// <param name="timeout">Maximum wait for the next complete record or clean EOF.</param>
     /// <param name="cancellationToken">Interrupts a pending read or final status check.</param>
-    /// <remarks>Each read starts a new idle window. Disposing the iterator early closes this capture.
+    /// <remarks>Each read starts a new idle window. A timeout between records ends capture normally.
+    /// Disposing the iterator early closes this capture.
     /// A partial record or a nonzero final status fails the action.</remarks>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public IEnumerable<DetailedData<object>> ReadChunk(
@@ -104,12 +105,34 @@ public sealed class PacketReaderProtocol(PacketReaderConfig configuration, ILogg
             for (long index = 0; ; index++)
             {
                 DetailedData<object>? frame = null;
-                PacketCommand.Stage(
-                    () => frame = PacketPcapCodec.ReadFrame(command.Output, _header, index),
-                    command.Interrupt,
-                    timeout,
-                    cancellationToken
-                );
+                var reachedEof = false;
+                try
+                {
+                    PacketCommand.Stage(
+                        () =>
+                        {
+                            frame = PacketPcapCodec.ReadFrame(command.Output, _header, index);
+                            reachedEof = frame == null;
+                        },
+                        command.InterruptRead,
+                        timeout,
+                        cancellationToken
+                    );
+                }
+                catch (TimeoutException) when (reachedEof)
+                {
+                    // Only a clean record boundary is idle. Preserve any reported tool failure.
+                    if (!command.Active)
+                        break;
+                    // Both shell watchers accept a newline, even when stdin was previously unused.
+                    PacketCommand.Stage(
+                        () => command.Input.WriteByte((byte)'\n'),
+                        command.Interrupt,
+                        CommandTimeout,
+                        cancellationToken
+                    );
+                    yield break;
+                }
                 if (frame == null)
                     break;
                 deliveringFrame = true;

@@ -63,6 +63,7 @@ public class PacketConfigurationTests
 
     [TestCase("password", null, null, true)]
     [TestCase(null, "key", "passphrase", true)]
+    [TestCase(null, null, null, false)]
     [TestCase("password", null, "passphrase", false)]
     [TestCase(" ", null, null, false)]
     [TestCase(null, " ", null, false)]
@@ -107,25 +108,27 @@ public class PacketConfigurationTests
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
     }
 
-    [Test]
-    public void ReaderConfiguration_RequiresAStopConditionAndAuthentication()
+    [TestCase(null, null, true)]
+    [TestCase(1, null, true)]
+    [TestCase(null, 1, true)]
+    [TestCase(1, 1, true)]
+    [TestCase(0, 1, false)]
+    [TestCase(1, -1, false)]
+    public void Reader_ValidatesOnlySuppliedLimits(int? count, int? duration, bool valid)
     {
         var configuration = new PacketReaderConfig
         {
             Host = "bench",
             Username = "qaas",
             CaptureInterface = "eth0",
+            Password = "password",
+            CapturePacketCount = count,
+            CaptureDurationSeconds = duration,
         };
-        var errors = new List<ValidationResult>();
-
-        var valid = ValidationUtils.TryValidateObjectRecursive(configuration, errors);
-
-        Assert.That(valid, Is.False);
         Assert.That(
-            errors.Select(error => error.ErrorMessage),
-            Has.Some.Contains("CapturePacketCount")
+            ValidationUtils.TryValidateObjectRecursive(configuration, []),
+            Is.EqualTo(valid)
         );
-        Assert.That(errors.Select(error => error.ErrorMessage), Has.Some.Contains("Password"));
     }
 
     [Test]

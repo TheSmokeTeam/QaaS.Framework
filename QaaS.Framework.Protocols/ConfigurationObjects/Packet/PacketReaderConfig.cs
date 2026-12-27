@@ -5,7 +5,7 @@ using QaaS.Framework.Configurations.CustomValidationAttributes;
 namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 
 /// <summary>Captures packets with dumpcap.</summary>
-/// <remarks>Set TimeoutMs on the consumer longer than the capture duration to allow a normal zero-match result.</remarks>
+/// <remarks>Consumer TimeoutMs ends an idle capture. Both remote limits are optional.</remarks>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
 public record PacketReaderConfig : BasePacketConfig, IReaderConfig
 {
@@ -25,9 +25,8 @@ public record PacketReaderConfig : BasePacketConfig, IReaderConfig
     [Description("BPF filter applied during capture"), DefaultValue(null)]
     public string? BpfFilter { get; set; }
 
-    /// <summary>Stops after this many matching frames. Required unless a duration is supplied.</summary>
+    /// <summary>Optional limit on matching frames captured by dumpcap.</summary>
     [
-        RequiredIfAny(nameof(CaptureDurationSeconds), [null]),
         Range(1, int.MaxValue),
         DefaultValue(null),
         Description(
