@@ -227,6 +227,60 @@ public class PacketSenderTests
     }
 
     [Test]
+    public async Task Send_QueuedWorkerCanCancelWithoutSpendingTheActiveBurstBudget()
+    {
+        using var sender = new PacketSenderProtocol(
+            new PacketSenderConfig { ReplayPacketCount = 1 },
+            NullLogger.Instance
+        );
+        using var confirming = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var active = Task.Run(() =>
+            sender.SendBurst([Frame()], default, _ =>
+                Replay(1, onExit: () =>
+                {
+                    confirming.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("Active replay was never released.");
+                })
+            )
+        );
+        try
+        {
+            Assert.That(confirming.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            Assert.Throws<OperationCanceledException>(() =>
+                sender.SendBurst([Frame()], stop.Token, _ =>
+                    throw new AssertionException("A second worker started a simultaneous burst.")
+                )
+            );
+        }
+        finally
+        {
+            release.Set();
+            await active;
+        }
+
+        Assert.That(sender.Schedule.RemainingItems, Is.Zero);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Assert.That(sender.SendBurst([Frame()], deadline.Token, _ => Replay(1)), Is.Empty);
+    }
+
+    [Test]
+    public void Send_FailedStagingReleasesTheSenderForAnotherWorker()
+    {
+        using var sender = new PacketSenderProtocol(new PacketSenderConfig(), NullLogger.Instance);
+        Assert.Throws<IOException>(() =>
+            sender.SendBurst([Frame()], default, _ => throw new IOException("Cannot start replay"))
+        );
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Assert.That(
+            sender.SendBurst([Frame()], deadline.Token, _ => Replay(1)),
+            Has.Count.EqualTo(1)
+        );
+    }
+
+    [Test]
     public void Send_CancelDuringPacingClosesTheStagedCommand()
     {
         using var sender = new PacketSenderProtocol(

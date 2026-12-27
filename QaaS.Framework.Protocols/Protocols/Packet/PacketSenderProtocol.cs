@@ -9,12 +9,13 @@ using Renci.SshNet;
 
 namespace QaaS.Framework.Protocols.Protocols.Packet;
 
-/// <summary>Stages and replays ordered packet bursts with tcpreplay over SSH.</summary>
+/// <summary>Stages and replays packet bursts with tcpreplay over SSH.</summary>
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
 public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogger logger)
     : IChunkSender,
         IDisposable
 {
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
     private SshClient? _client;
     internal PacketReplaySchedule Schedule { get; } = new(configuration);
     private TimeSpan SetupTimeout => TimeSpan.FromSeconds(configuration.CommandTimeoutSeconds);
@@ -42,7 +43,7 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
 
     /// <summary>Stages a complete Ethernet burst and returns only confirmed transmissions.</summary>
     /// <param name="chunkDataToSend">Ordered raw frames. Metadata, when present, must describe complete Ethernet frames.</param>
-    /// <param name="cancellationToken">Cancels staging, pacing or execution and closes the tool's channel.</param>
+    /// <param name="cancellationToken">Cancels the wait for the sender or interrupts this burst during staging, pacing or execution.</param>
     /// <remarks>A tool failure or ambiguous counter report fails the action. A confirmed cutoff may return a prefix.</remarks>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
     public IReadOnlyList<DetailedData<object>> SendChunk(
@@ -60,8 +61,26 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
         ));
     }
 
-    /// <summary>Caps enumeration, stages the burst, then credits setup time against the next dispatch.</summary>
+    /// <summary>Shares one replay schedule across publisher workers. Use sequential publishing to preserve source order.</summary>
     internal IReadOnlyList<DetailedData<object>> SendBurst(
+        IEnumerable<Data<object>> source,
+        CancellationToken token,
+        Func<PacketToolCommand, IPacketCommand> start
+    )
+    {
+        _sendLock.Wait(token);
+        try
+        {
+            return ReplayBurst(source, token, start);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    /// <summary>Caps enumeration, stages the burst, then credits setup time against the next dispatch.</summary>
+    private IReadOnlyList<DetailedData<object>> ReplayBurst(
         IEnumerable<Data<object>> source,
         CancellationToken token,
         Func<PacketToolCommand, IPacketCommand> start
@@ -242,5 +261,9 @@ public sealed class PacketSenderProtocol(PacketSenderConfig configuration, ILogg
 
     /// <summary>Releases the SSH session.</summary>
     /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
-    public void Dispose() => Disconnect();
+    public void Dispose()
+    {
+        Disconnect();
+        _sendLock.Dispose();
+    }
 }
