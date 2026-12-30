@@ -2,6 +2,7 @@ using QaaS.Framework.Protocols.ConfigurationObjects;
 using QaaS.Framework.Protocols.ConfigurationObjects.Elastic;
 using QaaS.Framework.Protocols.ConfigurationObjects.Kafka;
 using QaaS.Framework.Protocols.ConfigurationObjects.MongoDb;
+using QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 using QaaS.Framework.Protocols.ConfigurationObjects.RabbitMq;
 using QaaS.Framework.Protocols.ConfigurationObjects.Redis;
 using QaaS.Framework.Protocols.ConfigurationObjects.S3;
@@ -43,6 +44,7 @@ public static class SenderFactory
         IConnectable connectable = type switch
         {
             // Protocols supporting chunk sends
+            PacketSenderConfig config => new PacketSenderProtocol(config, logger),
             RedisSenderConfig config => new RedisProtocol(config, logger),
             MsSqlSenderConfig config => new MsSqlProtocol(config, logger, timeZoneId: timeZoneId),
             OracleSenderConfig config => new OracleSqlProtocol(config, logger, timeZoneId: timeZoneId),
