@@ -8,8 +8,9 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
 public abstract record BasePacketConfig
 {
+    // SSH endpoint
     /// <summary>SSH server hostname or IP address.</summary>
-    [Required, Description("SSH server hostname or IP address")]
+    [Required, Description("Hostname or IP address of the bench's SSH server.")]
     public string Host { get; set; } = string.Empty;
 
     /// <summary>SSH port on the bench. The default is 22.</summary>
@@ -20,22 +21,12 @@ public abstract record BasePacketConfig
     ]
     public int Port { get; set; } = 22;
 
-    /// <summary>Optional fingerprint used to verify the SSH server. When omitted, Runner uses the account's known_hosts file.</summary>
-    [
-        DefaultValue(null),
-        MinLength(50),
-        RegularExpression(@"\ASHA256:[A-Za-z0-9+/]{43}\z"),
-        Description(
-            "Verifies the SSH server's identity for both password and private-key login. Set the verified OpenSSH fingerprint with its SHA256: prefix, or omit this field to use a trusted entry matching Host and Port in the QaaS runner account's ~/.ssh/known_hosts file."
-        )
-    ]
-    public string? HostKeySha256 { get; set; }
-
+    // SSH login
     /// <summary>Account authorized to run this action’s packet tool on the bench.</summary>
     [
         Required,
         Description(
-            "Username for the SSH account on the bench. To log in, use Password or PrivateKeyPath. To verify the server, use HostKeySha256 or the QaaS runner account's known_hosts file."
+            "SSH account on the bench. Use Password or PrivateKeyPath to log in. See HostKeySha256 for server verification."
         )
     ]
     public string Username { get; set; } = string.Empty;
@@ -46,16 +37,14 @@ public abstract record BasePacketConfig
         MinLength(1),
         RegularExpression(@"^\s*\S[\s\S]*$"),
         DefaultValue(null),
-        Description(
-            "Password for the SSH account in Username. Required when PrivateKeyPath is omitted."
-        )
+        Description("SSH account password. Required when PrivateKeyPath is omitted.")
     ]
     public string? Password { get; set; }
 
     /// <summary>Path to the private key on the Runner host.</summary>
     [
         Description(
-            "For SSH key login, set the private key file path on the machine running QaaS. Register the matching public key for Username on the bench."
+            "Private key file path on the machine running QaaS. For key login, register the matching public key for Username on the bench."
         ),
         MinLength(1),
         RegularExpression(@"^\s*\S[\s\S]*$"),
@@ -66,13 +55,24 @@ public abstract record BasePacketConfig
     /// <summary>Passphrase for the configured private key, if encrypted.</summary>
     [
         NullIfAny(nameof(PrivateKeyPath), [null]),
-        Description(
-            "Unlocks the private key at PrivateKeyPath. Set only if that key is encrypted."
-        ),
+        Description("Passphrase for PrivateKeyPath. Required only for an encrypted key."),
         DefaultValue(null)
     ]
     public string? PrivateKeyPassphrase { get; set; }
 
+    // SSH server verification
+    /// <summary>Optional fingerprint used to verify the SSH server. When omitted, Runner uses the account's known_hosts file.</summary>
+    [
+        DefaultValue(null),
+        MinLength(50),
+        RegularExpression(@"\ASHA256:[A-Za-z0-9+/]{43}\z"),
+        Description(
+            "Verified OpenSSH server fingerprint with its SHA256: prefix. If omitted, the account running QaaS must have a trusted entry for Host and Port in ~/.ssh/known_hosts. This applies to both password and key login."
+        )
+    ]
+    public string? HostKeySha256 { get; set; }
+
+    // Remote execution
     /// <summary>Bench operating system used to select the remote shell. Defaults to Linux.</summary>
     [
         EnumDataType(typeof(PacketOperatingSystem)),
