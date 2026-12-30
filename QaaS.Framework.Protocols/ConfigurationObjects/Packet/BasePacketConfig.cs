@@ -67,7 +67,7 @@ public abstract record BasePacketConfig
         MinLength(50),
         RegularExpression(@"\ASHA256:[A-Za-z0-9+/]{43}\z"),
         Description(
-            "Verified OpenSSH server fingerprint with its SHA256: prefix. If omitted, the account running QaaS must have a trusted entry for Host and Port in ~/.ssh/known_hosts. This applies to both password and key login."
+            "Trusted fingerprint of the SSH server's host key in OpenSSH format, including the SHA256: prefix. If omitted, QaaS uses ssh-keygen to look up Host and Port in the runner account's ~/.ssh/known_hosts file. This applies to both password and private-key login."
         )
     ]
     public string? HostKeySha256 { get; set; }
