@@ -8,18 +8,24 @@ namespace QaaS.Framework.Protocols.ConfigurationObjects.Packet;
 /// <qaas-docs group="Framework APIs" subgroup="Packet bench" />
 public abstract record BasePacketConfig
 {
-    /// <summary>SSH host or address. The Runner verifies its key against the Runner account’s OpenSSH known_hosts file.</summary>
-    [
-        Required,
-        Description(
-            "SSH server hostname or IP address. The Runner uses OpenSSH ssh-keygen to look up its trusted key in ~/.ssh/known_hosts"
-        )
-    ]
+    /// <summary>SSH server hostname or IP address.</summary>
+    [Required, Description("SSH server hostname or IP address")]
     public string Host { get; set; } = string.Empty;
 
     /// <summary>SSH port on the bench. The default is 22.</summary>
     [Range(1, 65535), Description("SSH server port"), DefaultValue(22)]
     public int Port { get; set; } = 22;
+
+    /// <summary>Expected SSH server fingerprint in OpenSSH SHA256 format. Omit to verify against the Runner account's known_hosts.</summary>
+    [
+        DefaultValue(null),
+        MinLength(50),
+        RegularExpression(@"\ASHA256:[A-Za-z0-9+/]{43}\z"),
+        Description(
+            "Expected SSH host key fingerprint (SHA256: followed by 43 unpadded base64 characters). Omit to use the Runner account's OpenSSH known_hosts file."
+        )
+    ]
+    public string? HostKeySha256 { get; set; }
 
     /// <summary>Account authorized to run this action’s packet tool on the bench.</summary>
     [Required, Description("SSH username")]

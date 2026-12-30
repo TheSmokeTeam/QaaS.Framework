@@ -91,6 +91,32 @@ public class PacketConfigurationTests
         Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
     }
 
+    [TestCase(null, true)]
+    [TestCase("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true)]
+    [TestCase("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", false)]
+    [TestCase("SHA256:short", false)]
+    [TestCase("", false)]
+    [TestCase(" ", false)]
+    public void PacketConfiguration_ValidatesOptionalHostKeyFingerprint(
+        string? fingerprint,
+        bool valid
+    )
+    {
+        BasePacketConfig[] configs =
+        [
+            new PacketReaderConfig { CaptureInterface = "eth0" },
+            new PacketSenderConfig { TransmitInterface = "eth0" },
+        ];
+        foreach (var config in configs)
+        {
+            config.Host = "bench";
+            config.Username = "qaas";
+            config.Password = "password";
+            config.HostKeySha256 = fingerprint;
+            Assert.That(ValidationUtils.TryValidateObjectRecursive(config, []), Is.EqualTo(valid));
+        }
+    }
+
     [TestCase("dumpcap", true)]
     [TestCase(" ", false)]
     public void Reader_RequiresTheCaptureTool(string captureTool, bool valid)

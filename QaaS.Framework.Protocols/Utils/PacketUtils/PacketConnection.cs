@@ -7,7 +7,7 @@ namespace QaaS.Framework.Protocols.Utils.PacketUtils;
 /// <summary>Opens one authenticated, host-key verified SSH connection per action.</summary>
 internal static class PacketConnection
 {
-    /// <summary>Authenticates the action after checking the host against the Runner account's known_hosts file.</summary>
+    /// <summary>Authenticates the action after verifying the server's SSH host key.</summary>
     internal static SshClient Connect(BasePacketConfig config)
     {
         var auth = new List<AuthenticationMethod>();
@@ -33,12 +33,24 @@ internal static class PacketConnection
         };
         try
         {
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (string.IsNullOrEmpty(home))
-                throw new InvalidOperationException(
-                    "Cannot locate the Runner account's SSH user profile."
-                );
-            ConfigureKnownHosts(client, Path.Combine(home, ".ssh", "known_hosts"));
+            if (config.HostKeySha256 is { } fingerprint)
+            {
+                client.HostKeyReceived += (_, args) =>
+                    args.CanTrust = string.Equals(
+                        "SHA256:" + args.FingerPrintSHA256,
+                        fingerprint,
+                        StringComparison.Ordinal
+                    );
+            }
+            else
+            {
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrEmpty(home))
+                    throw new InvalidOperationException(
+                        "Cannot locate the Runner account's SSH user profile."
+                    );
+                ConfigureKnownHosts(client, Path.Combine(home, ".ssh", "known_hosts"));
+            }
             client.Connect();
             return client;
         }
